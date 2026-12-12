@@ -22,7 +22,7 @@ import numpy as np
 from fdtd_soi import bend_loss_db_per_cm, coupler_kappa0, mode_fdtd
 from inverse.graph import PhotonicGraph, sensor_graph
 from inverse.parameters import ParameterSet, bind, system_specs
-from ring import analyze_ring
+from ring import analyze_ring, kappa_for_critical
 from thermo import (
     CORNERS_K,
     dn_eff_dt,
@@ -135,6 +135,8 @@ def forward(graph: PhotonicGraph, stack: Stack) -> dict:
         "lod_riu": None,
         "resonance_nm": None,
         "coupling_regime": None,
+        "round_trip_amplitude": None,
+        "kappa_critical": None,
         "worst_abs_dlambda_nm": None,
         "worst_abs_dkappa": None,
     }
@@ -173,6 +175,13 @@ def forward(graph: PhotonicGraph, stack: Stack) -> dict:
             "lod_riu": None if ring_result["lod_riu"] is None else float(ring_result["lod_riu"]),
             "resonance_nm": float(ring_result["resonance_nm"]),
             "coupling_regime": ring_result["coupling_regime"],
+            "round_trip_amplitude": float(ring_result["round_trip_amplitude"]),
+            "kappa_critical": float(
+                kappa_for_critical(
+                    ring_result["round_trip_amplitude"],
+                    ring.params.get("config", "all-pass"),
+                )
+            ),
             "t_through": float(ring_result["t_through"]),
             "t_drop": None if ring_result["t_drop"] is None else float(ring_result["t_drop"]),
             "worst_abs_dlambda_nm": thermal["worst_abs_dlambda_nm"],

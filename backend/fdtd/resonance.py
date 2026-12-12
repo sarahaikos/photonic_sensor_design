@@ -297,13 +297,22 @@ def fdtd_dispersive_resonance(
     bc: str | tuple[str, ...] = "pec",
     cfl: float = 0.5,
     steps: int = 1600,
+    skip_steps: int = 0,
 ) -> dict:
-    """Ringdown of a Lorentz grid. ``omega_hint`` only sets the initial polarization."""
+    """Ringdown of a Lorentz grid. ``omega_hint`` only sets the initial polarization.
+
+    ``skip_steps`` drops the start of the record before the Prony fit. A bus
+    and a ring wall that are still exchanging energy bias a short fit; the
+    later samples are the single decay the complex pole is compared with.
+    """
     sim = YeeFdtd(eps_inf, spacing, bc=bc, cfl=cfl, poles=(pole,), pole_mask=mask)
     sim.set_electric(ez=ez, cosine_peak=True)
     sim.prime_lorentz(omega_hint)
     series = _project(sim, ez, int(steps))
-    omega, gamma, residual = _fit_damped_cosine(series, sim.dt)
+    skip = int(skip_steps)
+    if skip < 0 or skip > series.size - 8:
+        raise ValueError("skip_steps leaves too few samples to fit")
+    omega, gamma, residual = _fit_damped_cosine(series[skip:], sim.dt)
     corrected = _leapfrog_to_spatial(omega, sim.dt)
     return {
         "omega": omega,
@@ -329,6 +338,7 @@ def compare_dispersive_resonance(
     bc: str | tuple[str, ...] = "pec",
     cfl: float = 0.5,
     steps: int = 1600,
+    skip_steps: int = 0,
     omega_target: float | None = None,
     mode=None,
 ) -> dict:
@@ -351,6 +361,7 @@ def compare_dispersive_resonance(
         bc=bc,
         cfl=cfl,
         steps=steps,
+        skip_steps=skip_steps,
     )
     frozen_eps = permittivity_at(eps_inf, mask, pole, frozen_omega)
     if omega_target is None:

@@ -126,6 +126,28 @@ class PipelineTest(unittest.TestCase):
         self.assertTrue(radius["frozen"])
         self.assertEqual(radius["value"], radius["initial"])
 
+    def test_gap_and_length_can_match_the_round_trip_loss(self):
+        graph = sensor_graph("all-pass")
+        graph.lock("ring", "radius_um")
+        graph.nodes["cpl"].params["gap_nm"] = 174.0
+        graph.nodes["cpl"].params["length_um"] = 4.0
+        over = forward(graph, Stack())
+        critical = over["kappa_critical"]
+        self.assertAlmostEqual(critical, 1.0 - over["round_trip_amplitude"] ** 2, places=6)
+        self.assertGreater(over["kappa"], 10.0 * critical)
+        objective = SystemObjective(kappa_weight=1.0, kappa_target=critical)
+        result = inner_tune(
+            graph,
+            objective=objective,
+            steps=30,
+            step_size=0.01,
+            free={("cpl", "gap_nm"), ("cpl", "length_um")},
+        )
+        after = result["metrics"]
+        self.assertLess(abs(after["kappa"] - critical) / critical, 0.25)
+        self.assertGreater(after["extinction_db"], over["extinction_db"])
+        self.assertGreater(after["gap_nm"], 150.0)
+
     def test_outer_level_rejects_the_locked_coupler(self):
         objective = SystemObjective(kappa_weight=1.0, kappa_target=0.1)
         locked = sensor_graph("all-pass")
