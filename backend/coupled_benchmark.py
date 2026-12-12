@@ -7,9 +7,11 @@ and a sidewall notch. After the gap step, the rib and notch amplitude takes its
 own normalized step on the brush gradient, which is how topology optimization
 applies the same penalty.
 
-Every recorded design also calls ``compare_dispersive_resonance`` with the
-catalog silicon Lorentz pole, so the FDTD auxiliary update and the FDFD
-permittivity see one oscillator.
+Every recorded design turns that iteration's coupler density into ε∞ and a
+Lorentz weight, then calls ``compare_dispersive_resonance`` on that array.
+The catalog silicon pole is the oscillator in both the FDFD permittivity and
+the FDTD auxiliary update. The solve tracks the mode nearest the compact
+ring wavelength.
 
 Run from ``backend`` with the project virtualenv:
 
@@ -33,7 +35,7 @@ from pathlib import Path
 import numpy as np
 
 from fdtd.materials import C0, MATERIALS, permittivity
-from fdtd.resonance import block_mask, block_permittivity, compare_dispersive_resonance
+from fdtd.resonance import compare_dispersive_resonance, density_permittivity
 from inverse.graph import sensor_graph
 from inverse.parameters import bind, system_specs
 from inverse.pipeline import Stack, SystemObjective, forward, system_loss
@@ -67,8 +69,10 @@ _RIB_HALF_X = 18.0
 _RIB_HALF_Y = 280.0
 _NOTCH_HALF = 45.0
 
-_CAVITY_SHAPE = (16, 12)
-_CAVITY_SPACING = (40e-9, 50e-9)
+_SPACING_M = (DX_NM * 1e-9, DX_NM * 1e-9)
+# About 40 optical cycles at 1550 nm on this 25 nm grid. That is enough
+# decay for the Prony fit at the silicon-pole Q of a mode sitting in the guides.
+_LORENTZ_STEPS = 8000
 
 _ROOT = Path(__file__).resolve().parents[1]
 _OUT = _ROOT / "insights"
@@ -169,38 +173,49 @@ def _scalar_grad(coord: float, loss_at, eps: float) -> float:
     return (value - loss_at(lo)) / (coord - lo)
 
 
-def _lorentz_setup():
+def lorentz_metrics(
+    density: np.ndarray,
+    resonance_nm: float,
+    mode: np.ndarray | None = None,
+    omega_hint: float | None = None,
+) -> tuple[dict, np.ndarray, float]:
+    """Live coupler permittivity, scored by FDFD and by the FDTD auxiliary update.
+
+    The first call, with no ``mode``, takes the resonance nearest the compact
+    ring wavelength. Later calls pass that field back and follow it by overlap
+    as the gap and the violations change.
+    """
     silicon = MATERIALS["si"]
-    eps_inf = block_permittivity(_CAVITY_SHAPE, eps_core=float(silicon.eps_inf), eps_bg=1.0)
-    mask = block_mask(_CAVITY_SHAPE)
     pole = silicon.poles[0]
     if pole.kind != "lorentz":
         raise RuntimeError("silicon catalog entry is not a Lorentz pole")
-    return eps_inf, mask, pole
-
-
-def lorentz_metrics(setup, resonance_nm: float) -> dict:
-    """One silicon pole, scored by FDFD and by the FDTD auxiliary update."""
-    eps_inf, mask, pole = setup
+    eps_inf, mask = density_permittivity(density, eps_core=float(silicon.eps_inf), eps_bg=1.0)
+    if omega_hint is None:
+        omega = 2.0 * math.pi * C0 / (float(resonance_nm) * 1e-9)
+    else:
+        omega = float(omega_hint)
     started = time.perf_counter()
     report = compare_dispersive_resonance(
         eps_inf,
         mask,
         pole,
-        _CAVITY_SPACING,
+        _SPACING_M,
         frozen_omega=0.0,
+        omega_target=omega,
+        mode=mode,
         cfl=0.45,
-        steps=2000,
+        steps=_LORENTZ_STEPS,
     )
     elapsed = time.perf_counter() - started
     fdfd = report["fdfd"]
     fdtd = report["fdtd"]
     frozen = report["frozen"]
-    omega = 2.0 * math.pi * C0 / (float(resonance_nm) * 1e-9)
-    eps = permittivity(MATERIALS["si"], omega)
+    eps = permittivity(silicon, omega)
+    energy = np.asarray(fdfd["eps"], dtype=np.float64) * np.asarray(fdfd["ez"], dtype=np.float64) ** 2
+    silicon_energy = float(np.sum(mask * energy) / np.sum(energy))
     q_fdfd = float(fdfd["q"])
     q_fdtd = float(fdtd["q_corrected"])
-    return {
+    metrics = {
         "lorentz_s": elapsed,
         "q_fdfd": q_fdfd,
         "q_fdtd": q_fdtd,
@@ -212,9 +227,11 @@ def lorentz_metrics(setup, resonance_nm: float) -> dict:
         "fit_residual": float(fdtd["fit_residual"]),
         "frozen_wavelength_nm": float(frozen["wavelength_nm"]),
         "dispersive_shift_nm": float(fdfd["wavelength_nm"]) - float(frozen["wavelength_nm"]),
+        "silicon_energy": silicon_energy,
         "silicon_eps_real": float(eps.real),
         "silicon_eps_imag": float(eps.imag),
     }
+    return metrics, np.asarray(fdfd["ez"], dtype=np.float64), float(fdfd["omega"])
 
 
 def run_arm(
@@ -225,7 +242,6 @@ def run_arm(
     objective,
     brushes,
     mask,
-    lorentz_setup,
     gap_scaled: float,
     feature: float,
     mfs_weight: float,
@@ -235,10 +251,18 @@ def run_arm(
     velocity = np.zeros(1)
     history: list[dict] = []
     elapsed = 0.0
+    tracked_mode = None
+    tracked_omega = None
     for step in range(STEPS + 1):
         started = time.perf_counter()
         row = evaluate(bound, graph, stack, objective, brushes, mask, gap_scaled, feature, mfs_weight)
-        row.update(lorentz_metrics(lorentz_setup, row["resonance_nm"]))
+        metrics, tracked_mode, tracked_omega = lorentz_metrics(
+            coupler_density(row["gap_nm"], row["feature_amp"]),
+            row["resonance_nm"],
+            mode=tracked_mode,
+            omega_hint=tracked_omega,
+        )
+        row.update(metrics)
         eval_s = time.perf_counter() - started
         elapsed += eval_s
         row["arm"] = name
@@ -250,7 +274,8 @@ def run_arm(
         print(
             f"  {name:16s} {step:2d}  loss {row['loss']:.4f}  gap {row['gap_nm']:.1f} nm"
             f"  feature {row['feature_amp']:.2f}  κ {row['kappa']:.3f}"
-            f"  Q {row['q']:.0f}  ER {row['extinction_db']:.2f} dB"
+            f"  Q {row['q']:.0f}  λ {row['wavelength_fdfd_nm']:.1f} nm"
+            f"  ER {row['extinction_db']:.2f} dB"
             f"  brush {row['brush']:.4f}",
             flush=True,
         )
@@ -384,6 +409,8 @@ def arm_summary(history: list[dict]) -> dict:
         "q_fdfd": _mean([row["q_fdfd"] for row in history]),
         "q_fdtd": _mean([row["q_fdtd"] for row in history]),
         "dispersive_shift_nm": _mean([row["dispersive_shift_nm"] for row in history]),
+        "wavelength_span_nm": max(row["wavelength_fdfd_nm"] for row in history)
+        - min(row["wavelength_fdfd_nm"] for row in history),
         "silicon_eps_real": history[0]["silicon_eps_real"],
         "silicon_eps_imag": history[0]["silicon_eps_imag"],
         "ring_resonance_nm": history[0]["resonance_nm"],
@@ -544,6 +571,8 @@ def _csv(path: Path, rows: list[dict]) -> None:
         "q_fdfd",
         "q_fdtd",
         "rel_q",
+        "wavelength_fdfd_nm",
+        "silicon_energy",
         "lorentz_s",
         "fit_residual",
     ]
@@ -583,8 +612,8 @@ def _markdown(path: Path, context: dict) -> None:
         "",
         "Inverse design, foundry brushes, and the silicon Lorentz pole run in one loop.",
         "The compact ring model supplies loaded Q, extinction, and κ. The brush penalty",
-        "is inside the gap update. Each recorded design calls the same Lorentz pole from",
-        "FDFD and from the FDTD auxiliary update.",
+        "is inside the gap update. Each recorded design turns that iteration's coupler",
+        "density into the permittivity both solvers use.",
         "",
         "## Unit tests",
         "",
@@ -638,15 +667,19 @@ def _markdown(path: Path, context: dict) -> None:
         "",
         "## Lorentz pole across both solvers",
         "",
-        "The cavity is a silicon block on the same 16×12 mesh the dispersion unit test uses.",
-        "Its resonance is not the ring resonance. The check is that one catalog pole",
-        f"(`si`, Δε = {MATERIALS['si'].poles[0].eps_delta}, ω0 = {MATERIALS['si'].poles[0].omega0:.3e} rad/s)",
-        "produces the same complex root in both solvers while the optimizer is moving.",
+        f"The permittivity is the coupler raster ({NX}×{NY} at {DX_NM:.0f} nm): void is ε = 1 and",
+        f"silicon is ε∞ = {MATERIALS['si'].eps_inf}, with the fill fraction weighting the catalog",
+        f"Lorentz pole (`si`, Δε = {MATERIALS['si'].poles[0].eps_delta}, ω0 = {MATERIALS['si'].poles[0].omega0:.3e} rad/s).",
+        "FDFD and the FDTD auxiliary update see that same array. The first layout takes",
+        "the TMz mode nearest the compact-model ring wavelength; later layouts keep",
+        "that mode by overlap. Loaded Q in the table above is still the compact ring model.",
         "",
         f"- FDFD Q {coupled['q_fdfd']:.1f}, FDTD corrected Q {coupled['q_fdtd']:.1f}, mean relative difference {coupled['mean_rel_q']:.3e} (max {coupled['max_rel_q']:.3e}).",
         f"- Mean relative wavelength difference {coupled['mean_rel_wavelength']:.3e}. Worst FDTD fit residual {coupled['max_fit_residual']:.3e}.",
-        f"- Live FDFD wavelength is {abs(coupled['dispersive_shift_nm']):.2f} nm {'longer' if coupled['dispersive_shift_nm'] >= 0 else 'shorter'} than the cavity whose permittivity is frozen at ω = 0.",
-        f"- At the ring resonance ({coupled['ring_resonance_nm']:.2f} nm) the same pole gives ε = {coupled['silicon_eps_real']:.4f} + {coupled['silicon_eps_imag']:.4f} i.",
+        f"- Live FDFD wavelength is {abs(coupled['dispersive_shift_nm']):.2f} nm {'longer' if coupled['dispersive_shift_nm'] >= 0 else 'shorter'} than the same mode with permittivity frozen at ω = 0.",
+        f"- Initial layout {initial['wavelength_fdfd_nm']:.2f} nm, coupled selected {c_best['wavelength_fdfd_nm']:.2f} nm, unconstrained selected {p_best['wavelength_fdfd_nm']:.2f} nm. The coupled arm's wavelength moves {coupled['wavelength_span_nm']:.2f} nm while the gap and the violations change.",
+        f"- Silicon energy fraction {initial['silicon_energy']:.2f} on the initial layout and {c_best['silicon_energy']:.2f} on the coupled selection (compact ring {coupled['ring_resonance_nm']:.2f} nm).",
+        f"- At the ring resonance the same pole gives ε = {coupled['silicon_eps_real']:.4f} + {coupled['silicon_eps_imag']:.4f} i.",
         f"- {STEPS + 1} calls on the coupled arm, mean {coupled['mean_lorentz_s'] * 1000:.0f} ms, sum {coupled['mean_lorentz_s'] * (STEPS + 1):.2f} s.",
         "",
         "## Layouts",
@@ -717,15 +750,14 @@ def main() -> None:
     weight, winner = select_weight(samples)
     print(f"Brush weight {weight:.4f}, sweep minimum at {winner['gap_nm']:.1f} nm", flush=True)
 
-    setup = _lorentz_setup()
     gap0 = float(bound.pack()[0])
     print("Coupled arm", flush=True)
     coupled_hist = run_arm(
-        "coupled", bound, graph, stack, objective, brushes, mask, setup, gap0, 1.0, weight
+        "coupled", bound, graph, stack, objective, brushes, mask, gap0, 1.0, weight
     )
     print("Unconstrained arm", flush=True)
     plain_hist = run_arm(
-        "unconstrained", bound, graph, stack, objective, brushes, mask, setup, gap0, 1.0, 0.0
+        "unconstrained", bound, graph, stack, objective, brushes, mask, gap0, 1.0, 0.0
     )
     coupled = arm_summary(coupled_hist)
     plain = arm_summary(plain_hist)

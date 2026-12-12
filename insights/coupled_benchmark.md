@@ -2,13 +2,13 @@
 
 Inverse design, foundry brushes, and the silicon Lorentz pole run in one loop.
 The compact ring model supplies loaded Q, extinction, and κ. The brush penalty
-is inside the gap update. Each recorded design calls the same Lorentz pole from
-FDFD and from the FDTD auxiliary update.
+is inside the gap update. Each recorded design turns that iteration's coupler
+density into the permittivity both solvers use.
 
 ## Unit tests
 
 Ran `test_inverse.py`, `test_mfs_brush.py`, and `test_dispersive_resonance.py` before the coupled loop.
-25 tests, all passed, 0.478 s in the unittest timer (0.747 s wall clock).
+27 tests, all passed, 0.564 s in the unittest timer (0.812 s wall clock).
 
 ## Setup
 
@@ -22,10 +22,10 @@ Ran `test_inverse.py`, `test_mfs_brush.py`, and `test_dispersive_resonance.py` b
 
 Coupled loop: loss 3.7822 → 1.9199.
 Lowest loss is 1.9129 at iteration 18.
-90% of the drop from the start to that lowest loss is in hand at iteration 14 (6.83 s).
-Wall time 9.66 s, of which the Lorentz pair averages 111 ms per call.
+90% of the drop from the start to that lowest loss is in hand at iteration 14 (54.71 s).
+Wall time 76.62 s, of which the Lorentz pair averages 3305 ms per call.
 
-Unconstrained loop (brush weight 0): lowest loss 0.0010 at iteration 5 (1.51 s), endpoint loss 0.0669. Wall time 5.59 s.
+Unconstrained loop (brush weight 0): lowest loss 0.0010 at iteration 5 (20.89 s), endpoint loss 0.0669. Wall time 72.61 s.
 The table below uses the lowest-loss iterate of each arm. Histories are in `coupled_benchmark.json`.
 
 ## Sensor metrics and fabrication
@@ -57,16 +57,20 @@ Both designs stay over-coupled relative to the ring's round-trip loss, so the ex
 
 ## Lorentz pole across both solvers
 
-The cavity is a silicon block on the same 16×12 mesh the dispersion unit test uses.
-Its resonance is not the ring resonance. The check is that one catalog pole
-(`si`, Δε = 4.31, ω0 = 6.020e+15 rad/s)
-produces the same complex root in both solvers while the optimizer is moving.
+The permittivity is the coupler raster (96×112 at 25 nm): void is ε = 1 and
+silicon is ε∞ = 7.768, with the fill fraction weighting the catalog
+Lorentz pole (`si`, Δε = 4.31, ω0 = 6.020e+15 rad/s).
+FDFD and the FDTD auxiliary update see that same array. The first layout takes
+the TMz mode nearest the compact-model ring wavelength; later layouts keep
+that mode by overlap. Loaded Q in the table above is still the compact ring model.
 
-- FDFD Q 5399.8, FDTD corrected Q 5405.0, mean relative difference 9.696e-04 (max 9.696e-04).
-- Mean relative wavelength difference 1.181e-06. Worst FDTD fit residual 1.337e-07.
-- Live FDFD wavelength is 3.86 nm longer than the cavity whose permittivity is frozen at ω = 0.
-- At the ring resonance (1550.25 nm) the same pole gives ε = 12.2610 + 0.0071 i.
-- 21 calls on the coupled arm, mean 111 ms, sum 2.34 s.
+- FDFD Q 2674.0, FDTD corrected Q 2690.2, mean relative difference 8.399e-03 (max 2.971e-02).
+- Mean relative wavelength difference 1.643e-06. Worst FDTD fit residual 1.240e-07.
+- Live FDFD wavelength is 7.91 nm longer than the same mode with permittivity frozen at ω = 0.
+- Initial layout 1546.14 nm, coupled selected 1525.88 nm, unconstrained selected 1549.60 nm. The coupled arm's wavelength moves 20.57 nm while the gap and the violations change.
+- Silicon energy fraction 0.37 on the initial layout and 0.68 on the coupled selection (compact ring 1550.25 nm).
+- At the ring resonance the same pole gives ε = 12.2610 + 0.0071 i.
+- 21 calls on the coupled arm, mean 3305 ms, sum 69.40 s.
 
 ## Layouts
 

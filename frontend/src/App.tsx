@@ -828,6 +828,7 @@ export default function App() {
   const [libraryOpen, setLibraryOpen] = useState(true);
   const [propertiesOpen, setPropertiesOpen] = useState(true);
   const [resultsOpen, setResultsOpen] = useState(true);
+  const [resultsWidth, setResultsWidth] = useState(400);
   const [fdtdRun, setFdtdRun] = useState<FdtdReport | null>(null);
   const [fdtdBusy, setFdtdBusy] = useState(false);
   const [topologyRun, setTopologyRun] = useState<TopologyResult | null>(null);
@@ -1471,6 +1472,8 @@ export default function App() {
           title="Results"
           open={resultsOpen}
           onToggle={() => setResultsOpen((v) => !v)}
+          width={resultsWidth}
+          onResize={setResultsWidth}
         >
           {!circuit && solveStatus === "solving" ? (
             <p className="muted">Solving the circuit…</p>
@@ -2149,6 +2152,8 @@ function Bar({
   children,
   stacked = false,
   grow = false,
+  width,
+  onResize,
 }: {
   side: "left" | "right";
   title: string;
@@ -2157,11 +2162,59 @@ function Bar({
   children: ReactNode;
   stacked?: boolean;
   grow?: boolean;
+  width?: number;
+  onResize?: (width: number) => void;
 }) {
+  const drag = useRef<{ x: number; width: number } | null>(null);
+  const resizable = side === "right" && onResize != null && width != null;
+
+  function clampWidth(next: number) {
+    const max = Math.max(400, Math.round(window.innerWidth * 0.72));
+    return Math.min(max, Math.max(320, Math.round(next)));
+  }
+
+  function onResizeDown(e: PointerEvent<HTMLDivElement>) {
+    if (!resizable || width == null) return;
+    drag.current = { x: e.clientX, width };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    document.body.classList.add("resizing-pane");
+  }
+
+  function onResizeMove(e: PointerEvent<HTMLDivElement>) {
+    if (!drag.current || !onResize) return;
+    onResize(clampWidth(drag.current.width - (e.clientX - drag.current.x)));
+  }
+
+  function onResizeEnd() {
+    drag.current = null;
+    document.body.classList.remove("resizing-pane");
+  }
+
+  function onResizeDoubleClick() {
+    if (!onResize || width == null) return;
+    const wide = clampWidth(Math.round(window.innerWidth * 0.55));
+    onResize(width > 480 ? 400 : wide);
+  }
+
   return (
     <aside
       className={`bar ${side} ${open ? "open" : "closed"} ${stacked ? "stacked" : ""} ${grow ? "grow" : ""}`}
+      style={resizable && open ? { width, flex: `0 0 ${width}px` } : undefined}
     >
+      {resizable && open ? (
+        <div
+          className="bar-resize"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize results"
+          title="Drag to resize. Double-click to extend."
+          onPointerDown={onResizeDown}
+          onPointerMove={onResizeMove}
+          onPointerUp={onResizeEnd}
+          onPointerCancel={onResizeEnd}
+          onDoubleClick={onResizeDoubleClick}
+        />
+      ) : null}
       <button type="button" className="bar-toggle" onClick={onToggle} aria-expanded={open}>
         <span>{title}</span>
         <span className={`bar-chevron ${open ? "open" : ""}`} aria-hidden="true">
