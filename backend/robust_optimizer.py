@@ -3,14 +3,17 @@
 The scalar being minimized is
 
     optical_weight * (worst optical loss over the bias list)
-    + fabrication_weight * (design-rule penalty)
+    + fabrication_weight * (worst design-rule penalty over the same list)
 
-An invalid biased copy, such as a gap that closed, is treated as worse
-than any finite optical loss. The step moves the geometry against the
-gradient of that scalar. Densities use the smooth penalty and the smooth
-boundary offset, so the gradient is the chain rule through both. Coupler
-cross-sections and polygons use central differences of the same scalar.
-The input geometry is not modified; the best evaluated point is returned.
+Each eroded, nominal, and dilated realization is scored for both the
+optical loss and the foundry MFS penalty (linewidth, spacing, enclosed
+area, and curvature). An invalid biased copy, such as a gap that closed,
+is treated as worse than any finite optical loss. The step moves the
+geometry against the gradient of that scalar. Densities use the smooth
+penalty and the smooth boundary offset, so the gradient is the chain
+rule through both. Coupler cross-sections and polygons use central
+differences of the same scalar. The input geometry is not modified; the
+best evaluated point is returned.
 """
 
 from __future__ import annotations
@@ -52,6 +55,7 @@ class RobustEvaluation:
     worst_case: float
     fabrication: float
     optical_losses: tuple[float, ...]
+    fabrication_penalties: tuple[float, ...]
     invalid_scenarios: int
     penalty: PenaltyResult
 
@@ -123,6 +127,57 @@ def _configured_scenarios(scenarios, dilation_radii, erosion_radii) -> list[Bias
     return items
 
 
+def _invalid_penalty(geometry: Geometry) -> PenaltyResult:
+    if isinstance(geometry, DensityField):
+        gradient = np.zeros_like(geometry.rho)
+    elif isinstance(geometry, CouplerSection):
+        gradient = np.zeros(3, dtype=float)
+    else:
+        gradient = None
+    return PenaltyResult(
+        value=_INVALID_LOSS,
+        hard_value=_INVALID_LOSS,
+        violations=(),
+        gradient=gradient,
+        differentiable=gradient is not None,
+    )
+
+
+def _realization_penalty(geometry: Geometry, biased: Geometry, rules: DesignRules, *, beta: float | None = None) -> PenaltyResult:
+    check = detect_invalid(biased, reference=geometry)
+    if check.invalid:
+        return _invalid_penalty(biased if isinstance(biased, DensityField) else geometry)
+    if beta is None:
+        return fabrication_penalty(biased, rules)
+    return fabrication_penalty(biased, rules, beta=beta)
+
+
+def _worst_fabrication(
+    geometry: Geometry,
+    rules: DesignRules,
+    scenarios: list[BiasScenario],
+    *,
+    soft: bool = False,
+    beta: float = 8.0,
+) -> tuple[float, tuple[float, ...], PenaltyResult]:
+    """Design-rule penalty of every realization. The reported value is the worst."""
+    values: list[float] = []
+    worst_penalty = fabrication_penalty(geometry, rules, beta=beta) if soft else fabrication_penalty(geometry, rules)
+    worst = -math.inf
+    for scenario in scenarios:
+        biased = apply_scenario(geometry, scenario, soft=soft, beta=beta)
+        penalty = _realization_penalty(geometry, biased, rules, beta=beta if soft else None)
+        score = float(penalty.value if soft else penalty.hard_value)
+        values.append(score)
+        if score >= worst:
+            worst = score
+            worst_penalty = penalty
+    if not values:
+        score = float(worst_penalty.value if soft else worst_penalty.hard_value)
+        return score, (score,), worst_penalty
+    return float(worst), tuple(values), worst_penalty
+
+
 def _worst_optical(geometry: Geometry, optical_loss, scenarios: list[BiasScenario]) -> tuple[float, tuple[float, ...], int]:
     losses: list[float] = []
     invalid = 0
@@ -166,12 +221,11 @@ def evaluate_robust(
     scenarios,
     weights: RobustWeights | None = None,
 ) -> RobustEvaluation:
-    """Worst optical loss across the bias list, plus the fabrication penalty on the nominal."""
+    """Worst optical loss and worst MFS penalty across the eroded, nominal, and dilated list."""
     chosen = _weights_of(weights)
     items = _scenario_list(scenarios)
     worst, losses, invalid = _worst_optical(geometry, optical_loss, items)
-    penalty = fabrication_penalty(geometry, rules)
-    fabrication = penalty.hard_value
+    fabrication, fab_values, penalty = _worst_fabrication(geometry, rules, items)
     worst_for_sum = worst if np.isfinite(worst) else _INVALID_LOSS
     objective = combine_objectives(worst_for_sum, fabrication, chosen.optical, chosen.fabrication)
     return RobustEvaluation(
@@ -179,6 +233,7 @@ def evaluate_robust(
         worst_case=float(worst),
         fabrication=float(fabrication),
         optical_losses=losses,
+        fabrication_penalties=fab_values,
         invalid_scenarios=invalid,
         penalty=penalty,
     )
@@ -212,10 +267,34 @@ def _density_objective(geometry: DensityField, optical_and_grad, rules, scenario
     worst = max(losses)
     active = [grad for loss, grad in zip(losses, grads) if loss >= worst - 1e-8 * (1.0 + abs(worst))]
     optical_grad = np.mean(np.stack(active, axis=0), axis=0)
-    penalty = fabrication_penalty(geometry, rules, beta=beta)
-    objective = combine_objectives(worst, penalty.value, weights.optical, weights.fabrication)
-    gradient = weights.optical * optical_grad + weights.fabrication * penalty.gradient
-    return float(objective), gradient, float(worst), penalty
+    fab_values = []
+    fab_grads = []
+    worst_penalty = fabrication_penalty(geometry, rules, beta=beta)
+    for scenario in scenarios:
+        biased = apply_scenario(geometry, scenario, soft=True, beta=beta)
+        penalty = _realization_penalty(geometry, biased, rules, beta=beta)
+        if penalty.gradient is None:
+            raise ValueError("density fabrication penalty must return a gradient")
+        chain = _scenario_density_vjp(geometry, scenario, beta, penalty.gradient)
+        fab_values.append(float(penalty.value))
+        fab_grads.append(chain)
+        if penalty.value >= worst_penalty.value:
+            worst_penalty = penalty
+    fabrication = max(fab_values)
+    fab_active = [
+        grad for value, grad in zip(fab_values, fab_grads) if value >= fabrication - 1e-8 * (1.0 + abs(fabrication))
+    ]
+    fab_grad = np.mean(np.stack(fab_active, axis=0), axis=0)
+    objective = combine_objectives(worst, fabrication, weights.optical, weights.fabrication)
+    gradient = weights.optical * optical_grad + weights.fabrication * fab_grad
+    reported = PenaltyResult(
+        value=float(fabrication),
+        hard_value=float(worst_penalty.hard_value),
+        violations=worst_penalty.violations,
+        gradient=fab_grad,
+        differentiable=True,
+    )
+    return float(objective), gradient, float(worst), reported
 
 
 def _parameter_objective(geometry, optical_loss, rules, scenarios, weights) -> float:
@@ -226,10 +305,18 @@ def _parameter_objective(geometry, optical_loss, rules, scenarios, weights) -> f
     corner penalty. The hard linewidth number is still reported.
     """
     worst, _losses, _invalid = _worst_optical(geometry, optical_loss, scenarios)
-    if isinstance(geometry, PolygonLoop):
-        fabrication = polygon_curvature_term(geometry.vertices, rules)
-    else:
-        fabrication = fabrication_penalty(geometry, rules).value
+    fabrication = 0.0
+    for scenario in scenarios:
+        biased = apply_scenario(geometry, scenario)
+        check = detect_invalid(biased, reference=geometry)
+        if check.invalid:
+            fabrication = max(fabrication, _INVALID_LOSS)
+            continue
+        if isinstance(biased, PolygonLoop):
+            term = polygon_curvature_term(biased.vertices, rules)
+        else:
+            term = fabrication_penalty(biased, rules).value
+        fabrication = max(fabrication, float(term))
     return combine_objectives(worst, fabrication, weights.optical, weights.fabrication)
 
 
@@ -338,7 +425,8 @@ def optimize_robust(
 
     ``dilation_radii`` and ``erosion_radii`` add morphological corners on top
     of ``scenarios``. Either radius list may be omitted. The two lists are
-    independent, and the nominal geometry is scored once.
+    independent, and the nominal geometry is scored once. Each scored
+    realization contributes both its optical loss and its MFS penalty.
     """
     if steps < 1:
         raise ValueError("steps must be positive")
@@ -377,15 +465,15 @@ def optimize_robust(
 
         for step in range(int(steps)):
             objective = objective_of(current)
-            penalty = fabrication_penalty(current, rules)
+            fabrication, _fab_values, penalty = _worst_fabrication(current, rules, items)
             worst, _losses, _invalid = _worst_optical(current, optical_loss, items)
-            consider(step, current, objective, worst, penalty.hard_value)
+            consider(step, current, objective, worst, fabrication)
             gradient = _numeric_gradient(current, objective_of, fd_step)
             current = update_geometry(current, gradient, step_size)
         objective = objective_of(current)
-        penalty = fabrication_penalty(current, rules)
+        fabrication, _fab_values, penalty = _worst_fabrication(current, rules, items)
         worst, _losses, _invalid = _worst_optical(current, optical_loss, items)
-        consider(int(steps), current, objective, worst, penalty.hard_value)
+        consider(int(steps), current, objective, worst, fabrication)
 
     if best_eval is None:
         best_eval = evaluate_robust(best, optical_loss, rules, items, chosen)

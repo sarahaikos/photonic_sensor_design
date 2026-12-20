@@ -185,6 +185,10 @@ class InverseInput(BaseModel):
     thermal_lambda_weight: float = Field(default=0.0, ge=0)
     thermal_kappa_weight: float = Field(default=0.0, ge=0)
     lod_weight: float = Field(default=0.0, ge=0)
+    fabrication_aware: bool = True
+    dilation_radius_um: float = Field(default=0.02, ge=0)
+    erosion_radius_um: float = Field(default=0.02, ge=0)
+    fabrication_weight: float = Field(default=0.25, ge=0)
 
 
 @app.post("/api/inverse")
@@ -213,4 +217,8 @@ def inverse_design(payload: InverseInput):
         ),
         steps=payload.steps,
         step_size=payload.step_size,
+        fabrication_aware=payload.fabrication_aware,
+        dilation_radius=payload.dilation_radius_um,
+        erosion_radius=payload.erosion_radius_um,
+        fabrication_weight=payload.fabrication_weight,
     )

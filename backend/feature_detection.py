@@ -1,4 +1,4 @@
-"""Linewidth, spacing, and boundary curvature of a layout.
+"""Linewidth, spacing, enclosed area, and boundary curvature of a layout.
 
 Linewidth and spacing are measured on the medial axis. At each ridge pixel
 the width is the chord from one boundary to the other along the direction
@@ -7,6 +7,9 @@ leave the window are not features; they are the open cladding around a
 guide that runs to the edge. Straight bars and the gap between them come
 out on the pixel. A raster circle is within a couple of pixels because the
 walk is diagonal.
+
+Enclosed area is the area of a void that does not touch the window edge.
+A hole in a ring is one such void. Open cladding around a guide is not.
 
 Curvature of a density is the curvature of a smoothed core contour, in
 1/length. Curvature of a polygon is the turning angle divided by the mean
@@ -51,6 +54,14 @@ class CurvatureSample:
 
 
 @dataclass(frozen=True)
+class EnclosedVoid:
+    x: float
+    y: float
+    area: float
+    pixel_count: int
+
+
+@dataclass(frozen=True)
 class FeatureReport:
     min_linewidth: float
     min_spacing: float
@@ -61,6 +72,9 @@ class FeatureReport:
     mean_abs_curvature: float
     curvature_samples: tuple[CurvatureSample, ...]
     kappas: np.ndarray = field(repr=False)
+    min_enclosed_area: float = math.inf
+    enclosed_voids: tuple[EnclosedVoid, ...] = ()
+    small_enclosed: tuple[EnclosedVoid, ...] = ()
 
 
 def _medial_widths(feature: np.ndarray) -> np.ndarray:
@@ -249,7 +263,50 @@ def _empty_report() -> FeatureReport:
         mean_abs_curvature=0.0,
         curvature_samples=(),
         kappas=np.zeros(0, dtype=float),
+        min_enclosed_area=math.inf,
+        enclosed_voids=(),
+        small_enclosed=(),
     )
+
+
+def enclosed_voids(solid: np.ndarray, dx: float, origin: tuple[float, float] = (0.0, 0.0)) -> tuple[EnclosedVoid, ...]:
+    """Voids that do not touch the window edge, with area in length squared."""
+    solid = np.asarray(solid, dtype=bool)
+    void = ~solid
+    if void.size == 0 or not np.any(void):
+        return ()
+    labeled, count = label(void)
+    if count == 0:
+        return ()
+    border = set(int(v) for v in np.unique(labeled[0, :]))
+    border.update(int(v) for v in np.unique(labeled[-1, :]))
+    border.update(int(v) for v in np.unique(labeled[:, 0]))
+    border.update(int(v) for v in np.unique(labeled[:, -1]))
+    border.discard(0)
+    found: list[EnclosedVoid] = []
+    pixel_area = float(dx) * float(dx)
+    for index in range(1, count + 1):
+        if index in border:
+            continue
+        ys, xs = np.nonzero(labeled == index)
+        if ys.size == 0:
+            continue
+        found.append(
+            EnclosedVoid(
+                x=float(origin[0] + float(np.mean(xs)) * dx),
+                y=float(origin[1] + float(np.mean(ys)) * dx),
+                area=float(ys.size) * pixel_area,
+                pixel_count=int(ys.size),
+            )
+        )
+    found.sort(key=lambda item: (item.area, item.x, item.y))
+    return tuple(found)
+
+
+def _small_enclosed(voids: tuple[EnclosedVoid, ...], limit: float) -> tuple[EnclosedVoid, ...]:
+    if not np.isfinite(limit) or limit <= 0.0:
+        return ()
+    return tuple(item for item in voids if item.area < limit)
 
 
 def _finish(
@@ -261,6 +318,8 @@ def _finish(
     samples: tuple[CurvatureSample, ...],
     min_linewidth: float,
     min_spacing: float,
+    voids: tuple[EnclosedVoid, ...] = (),
+    min_enclosed_area: float = 0.0,
 ) -> FeatureReport:
     if kappas.size:
         absolute = np.abs(kappas)
@@ -271,6 +330,7 @@ def _finish(
         mean_abs = 0.0
     min_radius = 1.0 / max_abs if max_abs > 1e-12 else math.inf
     order = sorted(samples, key=lambda sample: abs(sample.kappa), reverse=True)
+    smallest = min((item.area for item in voids), default=math.inf)
     return FeatureReport(
         min_linewidth=_minimum(linewidth_px, dx),
         min_spacing=_minimum(spacing_px, dx),
@@ -281,6 +341,9 @@ def _finish(
         mean_abs_curvature=mean_abs,
         curvature_samples=tuple(order[:12]),
         kappas=np.array(kappas, dtype=float, copy=True),
+        min_enclosed_area=float(smallest),
+        enclosed_voids=voids,
+        small_enclosed=_small_enclosed(voids, min_enclosed_area),
     )
 
 
@@ -289,19 +352,21 @@ def analyze_features(
     *,
     min_linewidth: float = 0.0,
     min_spacing: float = 0.0,
+    min_enclosed_area: float = 0.0,
     dx: float | None = None,
 ) -> FeatureReport:
-    """Measure the narrowest core, the narrowest enclosed gap, and boundary curvature.
+    """Measure the narrowest core, the narrowest gap, enclosed voids, and curvature.
 
-    ``min_linewidth`` and ``min_spacing`` are the foundry limits used to
-    collect narrow bridges and gaps. Pass 0 to measure the minima without
-    flagging any of them. Lengths are in the geometry's own unit.
+    ``min_linewidth``, ``min_spacing``, and ``min_enclosed_area`` are the
+    foundry limits used to collect violations. Pass 0 to measure the minima
+    without flagging any of them. Lengths are in the geometry's own unit.
     """
     if isinstance(geometry, CouplerSection):
         origin = (0.0, 0.0)
         linewidth = np.array([[geometry.width_um]])
         spacing = np.array([[geometry.gap_um]])
         # Coupler strips are straight, so the sidewall curvature is zero.
+        # The gap is open cladding, not an enclosed void.
         # The 1x1 arrays are already in length units: dx = 1 keeps them so.
         return _finish(
             linewidth,
@@ -312,6 +377,8 @@ def analyze_features(
             (),
             min_linewidth,
             min_spacing,
+            (),
+            min_enclosed_area,
         )
     if isinstance(geometry, PolygonLoop):
         vertices = geometry.vertices
@@ -336,6 +403,8 @@ def analyze_features(
             samples,
             min_linewidth,
             min_spacing,
+            enclosed_voids(solid, pitch, origin),
+            min_enclosed_area,
         )
     if isinstance(geometry, DensityField):
         solid = geometry.rho >= 0.5
@@ -349,5 +418,7 @@ def analyze_features(
             samples,
             min_linewidth,
             min_spacing,
+            enclosed_voids(solid, geometry.dx, geometry.origin),
+            min_enclosed_area,
         )
     raise TypeError(f"unsupported geometry {type(geometry).__name__}")

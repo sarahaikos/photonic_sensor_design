@@ -1,12 +1,13 @@
 """Design-rule violations and a penalty an optimizer can step on.
 
 The hard penalty is the design rule itself: how far each narrow bridge,
-narrow gap, and tight corner sits past the foundry limit. A density also
-has a smooth stand-in. Width and spacing use the circular opening and
-closing from the minimum-feature brushes. Curvature uses an interface
-bending energy whose gradient is an exact vector-Jacobian product. That
-stand-in is what ``value`` and ``gradient`` refer to. ``hard_value`` stays
-the rule measurement either way.
+narrow gap, undersized enclosed void, and tight corner sits past the
+foundry limit. A density also has a smooth stand-in. Width and spacing
+use the circular opening and closing from the minimum-feature brushes.
+Enclosed area uses a closing whose disk matches the minimum hole.
+Curvature uses an interface bending energy whose gradient is an exact
+vector-Jacobian product. That stand-in is what ``value`` and ``gradient``
+refer to. ``hard_value`` stays the rule measurement either way.
 
 A polygon or a coupler cross-section does not carry a gray field, so the
 penalty there is the hard one. The coupler hinge is still differentiable
@@ -31,15 +32,18 @@ Geometry = DensityField | PolygonLoop | CouplerSection
 class DesignRules:
     """Foundry limits in the geometry's length unit. Radius is 1 / max |curvature|.
 
-    A non-positive ``min_radius`` turns the curvature rule off.
+    A non-positive ``min_radius`` turns the curvature rule off. A non-positive
+    ``min_enclosed_area`` turns the enclosed-void rule off.
     """
 
     min_linewidth: float
     min_spacing: float
     min_radius: float = 0.0
+    min_enclosed_area: float = 0.0
     linewidth_weight: float = 1.0
     spacing_weight: float = 1.0
     curvature_weight: float = 1.0
+    enclosed_area_weight: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -183,6 +187,15 @@ def _brush_radius(length: float, dx: float, shape: tuple[int, int]) -> int:
     return min(radius, cap)
 
 
+def _enclosed_radius(area: float, dx: float, shape: tuple[int, int]) -> int:
+    """Disk radius whose area matches the minimum enclosed void."""
+    radius_length = float(np.sqrt(max(float(area), 0.0) / np.pi))
+    radius = int(round(radius_length / float(dx)))
+    radius = max(radius, 1)
+    cap = max(1, min(shape) // 5)
+    return min(radius, cap)
+
+
 def _smooth_density_penalty(
     rho: np.ndarray,
     dx: float,
@@ -190,7 +203,7 @@ def _smooth_density_penalty(
     mask: np.ndarray,
     beta: float,
 ) -> tuple[float, np.ndarray]:
-    """Opening, closing, and interface bending. The gradient is ∂/∂ρ of the sum."""
+    """Opening, closing, enclosed-hole filling, and interface bending. The gradient is ∂/∂ρ of the sum."""
     grad = np.zeros_like(rho, dtype=float)
     value = 0.0
     if rules.min_linewidth > 0.0 and rules.linewidth_weight != 0.0:
@@ -207,6 +220,11 @@ def _smooth_density_penalty(
         term, term_grad = interface_curvature_penalty(rho, dx, 1.0 / rules.min_radius)
         value += rules.curvature_weight * term
         grad += rules.curvature_weight * term_grad
+    if rules.min_enclosed_area > 0.0 and rules.enclosed_area_weight != 0.0:
+        radius = _enclosed_radius(rules.min_enclosed_area, dx, rho.shape)
+        term, term_grad = feature_penalty(rho, circular_offsets(radius), beta, mask, "gap")
+        value += rules.enclosed_area_weight * term
+        grad += rules.enclosed_area_weight * term_grad
     return float(value), grad
 
 
@@ -238,6 +256,14 @@ def _hard_terms(report: FeatureReport, rules: DesignRules) -> tuple[float, tuple
             amount = abs(sample.kappa) - kappa_max
             if amount > 0.0:
                 violations.append(Violation("curvature", float(amount), sample.x, sample.y))
+    if rules.min_enclosed_area > 0.0:
+        for hole in report.enclosed_voids:
+            amount = rules.min_enclosed_area - hole.area
+            if amount <= 0.0:
+                continue
+            violations.append(Violation("enclosed_area", float(amount), hole.x, hole.y))
+            scale = amount / rules.min_enclosed_area
+            total += rules.enclosed_area_weight * scale * scale
     return float(total), tuple(violations)
 
 
@@ -251,6 +277,7 @@ def _coupler_penalty(section: CouplerSection, rules: DesignRules) -> PenaltyResu
         section,
         min_linewidth=rules.min_linewidth,
         min_spacing=rules.min_spacing,
+        min_enclosed_area=rules.min_enclosed_area,
     )
     hard, violations = _hard_terms(report, rules)
     grad = np.zeros(3, dtype=float)
@@ -271,13 +298,14 @@ def _coupler_penalty(section: CouplerSection, rules: DesignRules) -> PenaltyResu
 
 
 def evaluate_violations(geometry: Geometry, rules: DesignRules) -> tuple[Violation, ...]:
-    """Design-rule misses: narrow bridges, narrow gaps, and corners tighter than ``min_radius``."""
+    """Design-rule misses: narrow bridges, narrow gaps, small enclosed voids, and tight corners."""
     if isinstance(geometry, CouplerSection):
         return _coupler_penalty(geometry, rules).violations
     report = analyze_features(
         geometry,
         min_linewidth=rules.min_linewidth,
         min_spacing=rules.min_spacing,
+        min_enclosed_area=rules.min_enclosed_area,
     )
     _hard, violations = _hard_terms(report, rules)
     return violations
@@ -303,6 +331,7 @@ def fabrication_penalty(
             geometry,
             min_linewidth=rules.min_linewidth,
             min_spacing=rules.min_spacing,
+            min_enclosed_area=rules.min_enclosed_area,
         )
         hard, violations = _hard_terms(report, rules)
         return PenaltyResult(
@@ -317,6 +346,7 @@ def fabrication_penalty(
             geometry,
             min_linewidth=rules.min_linewidth,
             min_spacing=rules.min_spacing,
+            min_enclosed_area=rules.min_enclosed_area,
         )
         hard, violations = _hard_terms(report, rules)
         if mask is None:

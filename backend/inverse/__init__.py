@@ -2,7 +2,14 @@
 
 from inverse.graph import GraphError, PhotonicGraph, from_devices, sensor_graph
 from inverse.parameters import ParameterSet, ParameterSpec, bind
-from inverse.pipeline import Stack, SystemObjective, forward, run_inverse, system_loss
+from inverse.pipeline import (
+    Stack,
+    SystemObjective,
+    evaluate_realizations,
+    forward,
+    run_inverse,
+    system_loss,
+)
 
 __all__ = [
     "GraphError",
@@ -12,6 +19,7 @@ __all__ = [
     "Stack",
     "SystemObjective",
     "bind",
+    "evaluate_realizations",
     "forward",
     "from_devices",
     "run_inverse",

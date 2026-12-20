@@ -8,7 +8,15 @@ import numpy as np
 
 from inverse.graph import GraphError, PhotonicGraph, from_devices, sensor_graph
 from inverse.parameters import ParameterSpec, bind, system_specs
-from inverse.pipeline import Stack, SystemObjective, forward, inner_tune, run_inverse
+from inverse.pipeline import (
+    Stack,
+    SystemObjective,
+    evaluate_realizations,
+    forward,
+    inner_tune,
+    realize_sensor,
+    run_inverse,
+)
 
 
 class DagTest(unittest.TestCase):
@@ -147,6 +155,9 @@ class PipelineTest(unittest.TestCase):
         self.assertLess(abs(after["kappa"] - critical) / critical, 0.25)
         self.assertGreater(after["extinction_db"], over["extinction_db"])
         self.assertGreater(after["gap_nm"], 150.0)
+        self.assertTrue(result["fabrication_aware"])
+        self.assertEqual(set(result["realizations"]), {"eroded", "nominal", "dilated"})
+        self.assertGreater(result["realizations"]["dilated"]["kappa"], result["realizations"]["eroded"]["kappa"])
 
     def test_outer_level_rejects_the_locked_coupler(self):
         objective = SystemObjective(kappa_weight=1.0, kappa_target=0.1)
@@ -176,6 +187,34 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(len(result["candidates"]), 2)
         self.assertEqual(sum(1 for candidate in result["candidates"] if candidate["selected"]), 1)
         self.assertIn(result["selected"], {"all-pass sensor", "add-drop sensor"})
+        self.assertTrue(result["fabrication_aware"])
+        self.assertEqual(set(result["realizations"]), {"eroded", "nominal", "dilated"})
+
+    def test_realizations_widen_the_guide_and_close_the_gap_when_dilated(self):
+        graph = sensor_graph("all-pass")
+        stack = Stack()
+        dilated, dilated_stack, invalid = realize_sensor(graph, stack, 0.02)
+        eroded, eroded_stack, eroded_invalid = realize_sensor(graph, stack, -0.02)
+        self.assertFalse(invalid)
+        self.assertFalse(eroded_invalid)
+        self.assertAlmostEqual(dilated.nodes["cpl"].params["gap_nm"], 160.0)
+        self.assertAlmostEqual(eroded.nodes["cpl"].params["gap_nm"], 240.0)
+        self.assertAlmostEqual(dilated_stack.width_nm, 490.0)
+        self.assertAlmostEqual(eroded_stack.width_nm, 410.0)
+        self.assertEqual(graph.nodes["cpl"].params["gap_nm"], 200.0)
+        joint = evaluate_realizations(graph, stack, SystemObjective(kappa_target=0.1))
+        self.assertEqual(set(joint["realizations"]), {"eroded", "nominal", "dilated"})
+        self.assertGreaterEqual(joint["worst_case"], joint["realizations"]["nominal"]["optical"])
+        self.assertGreaterEqual(joint["objective"], joint["worst_case"])
+
+    def test_a_gap_below_the_foundry_spacing_raises_the_mfs_penalty(self):
+        graph = sensor_graph("all-pass")
+        graph.nodes["cpl"].params["gap_nm"] = 80.0
+        tight = evaluate_realizations(graph, Stack(), SystemObjective(kappa_target=0.1))
+        graph.nodes["cpl"].params["gap_nm"] = 250.0
+        legal = evaluate_realizations(graph, Stack(), SystemObjective(kappa_target=0.1))
+        self.assertGreater(tight["fabrication"], legal["fabrication"])
+        self.assertGreater(tight["realizations"]["nominal"]["fabrication"], 0.0)
 
 
 if __name__ == "__main__":

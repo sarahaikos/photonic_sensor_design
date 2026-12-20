@@ -16,7 +16,7 @@ from bias_sweep import (
     run_morphology_sweep,
 )
 from fabrication_penalty import DesignRules, fabrication_penalty, interface_curvature_penalty
-from feature_detection import analyze_features, vertex_curvatures
+from feature_detection import analyze_features, enclosed_voids, vertex_curvatures
 from geometry_bias import (
     CouplerSection,
     DensityField,
@@ -281,6 +281,40 @@ class FabricationPenaltyTest(unittest.TestCase):
         loose = fabrication_penalty(square, DesignRules(0.2, 0.2, min_radius=0.01))
         self.assertEqual(loose.hard_value, 0.0)
 
+    def test_a_small_enclosed_void_is_an_mfs_violation(self):
+        rho = np.ones((20, 20))
+        rho[8:11, 8:11] = 0.0
+        field = DensityField(rho, dx=1.0)
+        voids = enclosed_voids(field.rho >= 0.5, field.dx)
+        self.assertEqual(len(voids), 1)
+        self.assertAlmostEqual(voids[0].area, 9.0)
+        report = analyze_features(field, min_enclosed_area=16.0)
+        self.assertAlmostEqual(report.min_enclosed_area, 9.0)
+        self.assertTrue(report.small_enclosed)
+        tight = fabrication_penalty(field, DesignRules(0.0, 0.0, min_enclosed_area=16.0))
+        loose = fabrication_penalty(field, DesignRules(0.0, 0.0, min_enclosed_area=4.0))
+        self.assertGreater(tight.hard_value, 0.0)
+        self.assertTrue(any(item.kind == "enclosed_area" for item in tight.violations))
+        self.assertEqual(loose.hard_value, 0.0)
+        open_bar = fabrication_penalty(_bar(5, gap=4), DesignRules(0.0, 0.0, min_enclosed_area=16.0))
+        self.assertEqual(open_bar.hard_value, 0.0)
+
+    def test_enclosed_area_gradient_matches_finite_differences(self):
+        rng = np.random.default_rng(4)
+        rho = 0.2 + 0.6 * rng.random((10, 10))
+        rules = DesignRules(min_linewidth=0.0, min_spacing=0.0, min_enclosed_area=0.3)
+        beta = 5.0
+        penalty = fabrication_penalty(DensityField(rho, dx=0.1), rules, beta=beta)
+        eps = 1e-6
+        up = rho.copy()
+        down = rho.copy()
+        up[4, 5] += eps
+        down[4, 5] -= eps
+        plus = fabrication_penalty(DensityField(up, dx=0.1), rules, beta=beta).value
+        minus = fabrication_penalty(DensityField(down, dx=0.1), rules, beta=beta).value
+        fd = (plus - minus) / (2.0 * eps)
+        self.assertAlmostEqual(penalty.gradient[4, 5], fd, delta=max(1e-4, 3e-3 * abs(fd)))
+
 
 class BiasSweepTest(unittest.TestCase):
     def test_positive_sidewall_bias_increases_kappa(self):
@@ -501,6 +535,12 @@ class RobustOptimizerTest(unittest.TestCase):
         self.assertGreater(morphological.geometry.gap_um, section.gap_um)
         morph_scores = [row["objective"] for row in morphological.history]
         self.assertLess(min(morph_scores), morph_scores[0])
+        self.assertEqual(len(morphological.evaluation.optical_losses), 3)
+        self.assertEqual(len(morphological.evaluation.fabrication_penalties), 3)
+        self.assertGreaterEqual(
+            morphological.evaluation.fabrication,
+            max(morphological.evaluation.fabrication_penalties) - 1e-12,
+        )
 
     def test_density_step_follows_the_optical_and_brush_gradients(self):
         rho = np.full((12, 12), 0.2)
