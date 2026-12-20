@@ -11,6 +11,8 @@ from fdtd.resonance import (
     block_mask,
     block_permittivity,
     compare_dispersive_resonance,
+    density_permittivity,
+    fdfd_dispersive_resonance,
     fdfd_resonance,
 )
 
@@ -57,6 +59,32 @@ class DispersiveResonanceTest(unittest.TestCase):
         self.assertLess(time["gamma"], 0.0)
         self.assertLess(_rel(time["gamma"], live["gamma"]), 0.02)
         self.assertLess(_rel(time["q_corrected"], live["q"]), 0.02)
+
+    def test_fill_fraction_is_a_different_cavity_than_the_block(self):
+        density = np.zeros(_SHAPE)
+        density[2:14, 2:4] = 1.0
+        density[2:14, 8:10] = 1.0
+        eps_inf, mask = density_permittivity(density, eps_core=2.25, eps_bg=1.0)
+        self.assertTrue(np.array_equal(mask, density))
+        cavity = fdfd_resonance(eps_inf, _SPACING)
+        block = fdfd_resonance(block_permittivity(_SHAPE, eps_core=2.25), _SPACING)
+        self.assertGreater(abs(cavity["wavelength_nm"] - block["wavelength_nm"]), 5.0)
+
+    def test_frequency_target_keeps_the_block_resonance(self):
+        eps_inf = block_permittivity(_SHAPE, eps_core=2.25, eps_bg=1.0)
+        mask = block_mask(_SHAPE)
+        bare = fdfd_resonance(eps_inf, _SPACING)
+        pole = Pole("lorentz", 0.85, 1.55 * bare["omega"], 0.06 * 1.55 * bare["omega"])
+        untargeted = fdfd_dispersive_resonance(eps_inf, mask, pole, _SPACING)
+        aimed = fdfd_dispersive_resonance(
+            eps_inf, mask, pole, _SPACING, omega_target=bare["omega"]
+        )
+        self.assertLess(_rel(aimed["omega"], untargeted["omega"]), 1e-6)
+        self.assertLess(_rel(aimed["q"], untargeted["q"]), 1e-4)
+        followed = fdfd_dispersive_resonance(
+            eps_inf, mask, pole, _SPACING, omega_target=aimed["omega"], mode=aimed["ez"]
+        )
+        self.assertLess(_rel(followed["omega"], aimed["omega"]), 1e-6)
 
 
 def _rel(got: float, want: float) -> float:

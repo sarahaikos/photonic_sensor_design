@@ -57,6 +57,29 @@ def block_mask(shape: tuple[int, int]) -> np.ndarray:
     return mask
 
 
+def density_permittivity(
+    density,
+    eps_core: float,
+    eps_bg: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """ε∞ and Lorentz weight for a material fill fraction.
+
+    ``density`` is the live geometry: 1 inside the design material and 0 in
+    the background, with grayscale edges allowed. The weight is that same
+    fraction, so a later Lorentz pole sits only on the design material.
+    """
+    weight = np.asarray(density, dtype=np.float64)
+    if weight.ndim != 2 or weight.size == 0:
+        raise ValueError("density must have shape (nx, ny)")
+    if not np.isfinite(weight).all() or np.any(weight < 0.0) or np.any(weight > 1.0):
+        raise ValueError("density must be finite and in [0, 1]")
+    core = float(eps_core)
+    bg = float(eps_bg)
+    if core <= 0.0 or bg <= 0.0:
+        raise ValueError("permittivities must be positive")
+    return bg + weight * (core - bg), weight
+
+
 def permittivity_at(eps_inf, mask, pole, omega: float) -> np.ndarray:
     """ε∞ plus the real Lorentz susceptibility at one frequency, on ``mask``."""
     grid = np.asarray(eps_inf, dtype=np.float64)
@@ -73,12 +96,26 @@ def fdfd_resonance(
     *,
     bc: str | tuple[str, ...] = "pec",
     alpha: float = 0.0,
+    omega_target: float | None = None,
+    mode=None,
 ) -> dict:
-    """Lowest TMz resonance of ``eps`` from the discrete curl-curl operator."""
+    """TMz resonance of ``eps`` from the discrete curl-curl operator.
+
+    With no target this is the lowest mode. ``omega_target`` shift-inverts
+    near that frequency and keeps the closest mode; ``mode`` breaks a tie by
+    overlap with a field already in hand.
+    """
     grid = np.asarray(eps, dtype=np.float64)
     if grid.ndim != 2:
         raise ValueError("eps must have shape (nx, ny)")
-    omega0, ez = _fundamental(grid, spacing, bc)
+    omega0, ez = _fundamental(
+        grid,
+        spacing,
+        bc,
+        sigma_omega=None if omega_target is None else float(omega_target),
+        prefer=None if mode is None else np.asarray(mode, dtype=np.float64),
+        nearest=omega_target is not None and mode is None,
+    )
     pole = _pole(omega0, alpha)
     return {
         "omega0": omega0,
@@ -164,6 +201,8 @@ def fdfd_dispersive_resonance(
     *,
     bc: str | tuple[str, ...] = "pec",
     iterations: int = 24,
+    omega_target: float | None = None,
+    mode=None,
 ) -> dict:
     """TMz resonance whose permittivity is the Lorentz pole at that same ω.
 
@@ -172,6 +211,11 @@ def fdfd_dispersive_resonance(
     permittivity was built from. With that mode held fixed, a scalar Newton
     solve then moves ω into the complex plane so ω² ε(ω) stays on the same
     Rayleigh quotient. That complex root is the decay the FDTD ringdown sees.
+
+    ``omega_target`` starts on the mode nearest that frequency, then keeps
+    the mode by overlap while ε(ω) updates. Pass ``mode`` to keep a field
+    from the previous geometry instead of the nearest neighbor. Without a
+    target, the solve tracks the lowest mode of the grid.
     """
     grid = np.asarray(eps_inf, dtype=np.float64)
     weight = np.asarray(mask, dtype=np.float64)
@@ -179,21 +223,43 @@ def fdfd_dispersive_resonance(
         raise ValueError("eps_inf and mask must be matching 2D grids")
     if getattr(pole, "kind", None) != "lorentz":
         raise ValueError("dispersive resonance uses a Lorentz pole")
+    targeted = omega_target is not None
+    if targeted and (not np.isfinite(omega_target) or float(omega_target) <= 0.0):
+        raise ValueError("omega_target must be positive")
+    if mode is not None and not targeted:
+        raise ValueError("mode tracking needs omega_target")
+    carried = None if mode is None else np.asarray(mode, dtype=np.float64)
+    if carried is not None and carried.shape != grid.shape:
+        raise ValueError("mode shape must match eps_inf")
 
-    def _at(query: float):
+    def _at(query: float, prefer):
         built = permittivity_at(grid, weight, pole, query)
         if np.any(built <= 0.0) or not np.isfinite(built).all():
             raise RuntimeError("dispersive permittivity left the positive reals")
-        found, mode = _fundamental(built, spacing, bc, sigma_omega=query)
+        found, mode = _fundamental(
+            built,
+            spacing,
+            bc,
+            sigma_omega=query,
+            prefer=prefer,
+            nearest=prefer is None and targeted,
+        )
         return found, mode, built
 
-    # Secant on f(ω) = ω_eig(ε(ω)) − ω. The first sample is the nondispersive cavity.
-    omega, _bare = _fundamental(grid, spacing, bc)
-    eig, ez, eps = _at(omega)
+    # Secant on f(ω) = ω_eig(ε(ω)) − ω. An untargeted solve samples the
+    # nondispersive fundamental first. A targeted solve samples ε at the
+    # requested frequency and holds that mode by overlap.
+    if targeted:
+        omega = float(omega_target)
+        prefer = carried
+    else:
+        omega, _bare = _fundamental(grid, spacing, bc)
+        prefer = None
+    eig, ez, eps = _at(omega, prefer)
     previous_query, previous_gap = omega, eig - omega
     query = eig
     for _ in range(int(iterations)):
-        eig, ez, eps = _at(query)
+        eig, ez, eps = _at(query, ez if targeted else None)
         gap = eig - query
         if abs(gap) <= 1e-11 * abs(eig):
             omega = eig
@@ -231,13 +297,22 @@ def fdtd_dispersive_resonance(
     bc: str | tuple[str, ...] = "pec",
     cfl: float = 0.5,
     steps: int = 1600,
+    skip_steps: int = 0,
 ) -> dict:
-    """Ringdown of a Lorentz block. ``omega_hint`` only sets the initial polarization."""
+    """Ringdown of a Lorentz grid. ``omega_hint`` only sets the initial polarization.
+
+    ``skip_steps`` drops the start of the record before the Prony fit. A bus
+    and a ring wall that are still exchanging energy bias a short fit; the
+    later samples are the single decay the complex pole is compared with.
+    """
     sim = YeeFdtd(eps_inf, spacing, bc=bc, cfl=cfl, poles=(pole,), pole_mask=mask)
     sim.set_electric(ez=ez, cosine_peak=True)
     sim.prime_lorentz(omega_hint)
     series = _project(sim, ez, int(steps))
-    omega, gamma, residual = _fit_damped_cosine(series, sim.dt)
+    skip = int(skip_steps)
+    if skip < 0 or skip > series.size - 8:
+        raise ValueError("skip_steps leaves too few samples to fit")
+    omega, gamma, residual = _fit_damped_cosine(series[skip:], sim.dt)
     corrected = _leapfrog_to_spatial(omega, sim.dt)
     return {
         "omega": omega,
@@ -263,9 +338,19 @@ def compare_dispersive_resonance(
     bc: str | tuple[str, ...] = "pec",
     cfl: float = 0.5,
     steps: int = 1600,
+    skip_steps: int = 0,
+    omega_target: float | None = None,
+    mode=None,
 ) -> dict:
-    """Live dispersive resonance against FDTD, and against ε frozen at another ω."""
-    live = fdfd_dispersive_resonance(eps_inf, mask, pole, spacing, bc=bc)
+    """Live dispersive resonance against FDTD, and against ε frozen at another ω.
+
+    ``omega_target`` asks both the live solve and the frozen-ε solve for the
+    same mode: the one nearest that frequency on the live permittivity, or
+    the overlap with ``mode`` when a previous field is passed in.
+    """
+    live = fdfd_dispersive_resonance(
+        eps_inf, mask, pole, spacing, bc=bc, omega_target=omega_target, mode=mode
+    )
     time = fdtd_dispersive_resonance(
         eps_inf,
         mask,
@@ -276,8 +361,19 @@ def compare_dispersive_resonance(
         bc=bc,
         cfl=cfl,
         steps=steps,
+        skip_steps=skip_steps,
     )
-    frozen = fdfd_resonance(permittivity_at(eps_inf, mask, pole, frozen_omega), spacing, bc=bc)
+    frozen_eps = permittivity_at(eps_inf, mask, pole, frozen_omega)
+    if omega_target is None:
+        frozen = fdfd_resonance(frozen_eps, spacing, bc=bc)
+    else:
+        frozen = fdfd_resonance(
+            frozen_eps,
+            spacing,
+            bc=bc,
+            omega_target=live["omega"],
+            mode=live["ez"],
+        )
     return {"fdfd": live, "fdtd": time, "frozen": frozen}
 
 
@@ -316,7 +412,14 @@ def _block_slices(shape: tuple[int, int]) -> tuple[slice, slice]:
     return slice(nx // 5, 4 * nx // 5), slice(ny // 4, 3 * ny // 4)
 
 
-def _fundamental(eps: np.ndarray, spacing, bc, sigma_omega: float | None = None) -> tuple[float, np.ndarray]:
+def _fundamental(
+    eps: np.ndarray,
+    spacing,
+    bc,
+    sigma_omega: float | None = None,
+    prefer: np.ndarray | None = None,
+    nearest: bool = False,
+) -> tuple[float, np.ndarray]:
     ops = yee_operators(eps.shape, spacing, bc=bc)
     # TMz: (∇ × ∇ × Ez) = -(∂xb ∂xf + ∂yb ∂yf) Ez = ω₀² μ₀ ε₀ εᵣ Ez.
     laplace = -(ops.Dxb @ ops.Dxf + ops.Dyb @ ops.Dyf).astype(np.float64)
@@ -334,8 +437,26 @@ def _fundamental(eps: np.ndarray, spacing, bc, sigma_omega: float | None = None)
         shift = (0.35 * guess) ** 2
     else:
         shift = float(sigma_omega) ** 2
-    vals, vecs = eigsh(laplace, k=3, M=mass, sigma=shift, which="LM")
-    pick = int(np.argmin(vals.real))
+    count = 6 if prefer is not None else 3
+    vals, vecs = eigsh(laplace, k=count, M=mass, sigma=shift, which="LM")
+    if prefer is not None:
+        template = np.asarray(prefer, dtype=np.float64).ravel()
+        template = template / (np.linalg.norm(template) + 1e-30)
+        overlaps = []
+        for index in range(vecs.shape[1]):
+            trial = np.real(vecs[:, index])
+            trial = trial / (np.linalg.norm(trial) + 1e-30)
+            overlaps.append(abs(float(np.dot(template, trial))))
+        pick = int(np.argmax(overlaps))
+        if overlaps[pick] < 0.5:
+            raise RuntimeError("dispersive resonance lost the tracked mode")
+    elif nearest:
+        if sigma_omega is None or not np.isfinite(sigma_omega) or float(sigma_omega) <= 0.0:
+            raise ValueError("nearest mode selection needs a positive frequency")
+        freqs = np.sqrt(np.maximum(vals.real, 0.0))
+        pick = int(np.argmin(np.abs(freqs - float(sigma_omega))))
+    else:
+        pick = int(np.argmin(vals.real))
     omega0 = float(np.sqrt(vals[pick].real))
     ez = np.real(vecs[:, pick]).reshape(eps.shape)
     residual = np.linalg.norm(laplace @ ez.ravel() - (omega0**2) * (mass @ ez.ravel()))

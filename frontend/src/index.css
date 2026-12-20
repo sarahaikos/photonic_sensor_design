@@ -398,8 +398,40 @@ button:focus-visible {
 }
 
 .bar.right {
+  position: relative;
   border-right: none;
   border-left: 1px solid var(--glass-line);
+}
+
+.bar-resize {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -5px;
+  width: 10px;
+  cursor: col-resize;
+  z-index: 3;
+  touch-action: none;
+}
+
+.bar-resize::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 4px;
+  width: 2px;
+  background: transparent;
+}
+
+.bar-resize:hover::after,
+body.resizing-pane .bar-resize::after {
+  background: color-mix(in srgb, var(--ink) 40%, transparent);
+}
+
+body.resizing-pane {
+  cursor: col-resize;
+  user-select: none;
 }
 
 .bar.open {
@@ -1209,7 +1241,9 @@ label {
 }
 
 .plot {
+  display: block;
   width: 100%;
+  max-width: 372px;
   height: auto;
   background: var(--glass-soft);
   border: 1px solid var(--glass-line);
@@ -1259,6 +1293,7 @@ label {
 .field-axes {
   display: block;
   width: 100%;
+  max-width: 372px;
   height: auto;
   background: var(--glass-strong);
   border: 1px solid var(--glass-line);
