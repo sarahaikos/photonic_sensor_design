@@ -1,0 +1,351 @@
+"""Worst-case optical loss plus a fabrication penalty, then a geometry step.
+
+The scalar being minimized is
+
+    optical_weight * (worst optical loss over the bias list)
+    + fabrication_weight * (design-rule penalty)
+
+An invalid biased copy, such as a gap that closed, is treated as worse
+than any finite optical loss. The step moves the geometry against the
+gradient of that scalar. Densities use the smooth penalty and the smooth
+boundary offset, so the gradient is the chain rule through both. Coupler
+cross-sections and polygons use central differences of the same scalar.
+The input geometry is not modified; the best evaluated point is returned.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, replace
+
+import numpy as np
+
+from bias_sweep import BiasScenario
+from fabrication_penalty import DesignRules, PenaltyResult, fabrication_penalty
+from feature_detection import vertex_curvatures
+from geometry_bias import (
+    CouplerSection,
+    DensityField,
+    Geometry,
+    PolygonLoop,
+    apply_boundary_offset,
+    copy_geometry,
+    detect_invalid,
+    offset_density_vjp,
+    signed_area,
+)
+
+# A closed gap or an inverted polygon outranks any ordinary κ error.
+_INVALID_LOSS = 1.0e6
+
+
+@dataclass(frozen=True)
+class RobustWeights:
+    optical: float = 1.0
+    fabrication: float = 1.0
+
+
+@dataclass
+class RobustEvaluation:
+    objective: float
+    worst_case: float
+    fabrication: float
+    optical_losses: tuple[float, ...]
+    invalid_scenarios: int
+    penalty: PenaltyResult
+
+
+@dataclass
+class OptimizeResult:
+    geometry: Geometry
+    history: list[dict]
+    evaluation: RobustEvaluation
+
+
+def combine_objectives(
+    optical: float,
+    fabrication: float,
+    optical_weight: float = 1.0,
+    fabrication_weight: float = 1.0,
+) -> float:
+    """Weighted sum of an optical loss and a fabrication penalty. Both are minimized."""
+    return float(optical_weight) * float(optical) + float(fabrication_weight) * float(fabrication)
+
+
+def worst_case_performance(values, *, lower_is_better: bool = True) -> float:
+    """Worst finite performance in ``values``.
+
+    A loss uses ``lower_is_better=True``: the worst case is the largest
+    finite value. A metric you want to keep high, such as transmission,
+    uses ``lower_is_better=False``: the worst case is the smallest.
+    """
+    finite = [float(value) for value in values if value is not None and np.isfinite(value)]
+    if not finite:
+        raise ValueError("no finite performances")
+    return max(finite) if lower_is_better else min(finite)
+
+
+def _weights_of(weights: RobustWeights | None) -> RobustWeights:
+    return RobustWeights() if weights is None else weights
+
+
+def _scenario_list(scenarios) -> list[BiasScenario]:
+    items = list(scenarios)
+    if not items:
+        raise ValueError("at least one bias scenario is required")
+    for item in items:
+        if not isinstance(item, BiasScenario):
+            raise TypeError("scenarios must be BiasScenario values; use make_scenarios")
+    return items
+
+
+def _worst_optical(geometry: Geometry, optical_loss, scenarios: list[BiasScenario]) -> tuple[float, tuple[float, ...], int]:
+    losses: list[float] = []
+    invalid = 0
+    for scenario in scenarios:
+        biased = apply_boundary_offset(geometry, scenario.offset)
+        check = detect_invalid(biased, reference=geometry)
+        if check.invalid:
+            invalid += 1
+            losses.append(_INVALID_LOSS)
+            continue
+        value = float(optical_loss(biased))
+        if not np.isfinite(value):
+            invalid += 1
+            losses.append(_INVALID_LOSS)
+            continue
+        losses.append(value)
+    finite = [value for value in losses if value < _INVALID_LOSS]
+    if invalid or not finite:
+        worst = _INVALID_LOSS
+    else:
+        worst = max(finite)
+    return worst, tuple(losses), invalid
+
+
+def polygon_curvature_term(vertices: np.ndarray, rules: DesignRules) -> float:
+    """Mean squared curvature excess of a polygon. Smooth in the vertex coordinates."""
+    if rules.min_radius <= 0.0 or rules.curvature_weight == 0.0:
+        return 0.0
+    kappas, _samples = vertex_curvatures(vertices)
+    if kappas.size == 0:
+        return 0.0
+    kappa_max = 1.0 / rules.min_radius
+    excess = np.maximum(np.abs(kappas) - kappa_max, 0.0)
+    return rules.curvature_weight * float(np.mean(excess * excess) / (kappa_max * kappa_max))
+
+
+def evaluate_robust(
+    geometry: Geometry,
+    optical_loss,
+    rules: DesignRules,
+    scenarios,
+    weights: RobustWeights | None = None,
+) -> RobustEvaluation:
+    """Worst optical loss across the bias list, plus the fabrication penalty on the nominal."""
+    chosen = _weights_of(weights)
+    items = _scenario_list(scenarios)
+    worst, losses, invalid = _worst_optical(geometry, optical_loss, items)
+    penalty = fabrication_penalty(geometry, rules)
+    fabrication = penalty.hard_value
+    worst_for_sum = worst if np.isfinite(worst) else _INVALID_LOSS
+    objective = combine_objectives(worst_for_sum, fabrication, chosen.optical, chosen.fabrication)
+    return RobustEvaluation(
+        objective=objective,
+        worst_case=float(worst),
+        fabrication=float(fabrication),
+        optical_losses=losses,
+        invalid_scenarios=invalid,
+        penalty=penalty,
+    )
+
+
+def _density_objective(geometry: DensityField, optical_and_grad, rules, scenarios, weights, beta):
+    losses = []
+    grads = []
+    for scenario in scenarios:
+        biased = apply_boundary_offset(geometry, scenario.offset, soft=True, beta=beta)
+        loss, upstream = optical_and_grad(biased)
+        if upstream is None:
+            raise ValueError("optical_and_grad must return (loss, dloss/drho) for a density")
+        upstream = np.asarray(upstream, dtype=float)
+        if upstream.shape != geometry.rho.shape:
+            raise ValueError("optical gradient must match the density shape")
+        chain = offset_density_vjp(geometry.rho, scenario.offset / geometry.dx, beta, upstream)
+        losses.append(float(loss))
+        grads.append(chain)
+    worst = max(losses)
+    active = [grad for loss, grad in zip(losses, grads) if loss >= worst - 1e-8 * (1.0 + abs(worst))]
+    optical_grad = np.mean(np.stack(active, axis=0), axis=0)
+    penalty = fabrication_penalty(geometry, rules, beta=beta)
+    objective = combine_objectives(worst, penalty.value, weights.optical, weights.fabrication)
+    gradient = weights.optical * optical_grad + weights.fabrication * penalty.gradient
+    return float(objective), gradient, float(worst), penalty
+
+
+def _parameter_objective(geometry, optical_loss, rules, scenarios, weights) -> float:
+    """Scalar whose finite difference is the coupler or polygon step.
+
+    Polygon linewidth is a raster count, piecewise constant in the vertex
+    positions, so the polygon step uses the optical loss plus the analytic
+    corner penalty. The hard linewidth number is still reported.
+    """
+    worst, _losses, _invalid = _worst_optical(geometry, optical_loss, scenarios)
+    if isinstance(geometry, PolygonLoop):
+        fabrication = polygon_curvature_term(geometry.vertices, rules)
+    else:
+        fabrication = fabrication_penalty(geometry, rules).value
+    return combine_objectives(worst, fabrication, weights.optical, weights.fabrication)
+
+
+def _numeric_gradient(geometry, objective, step: float) -> np.ndarray:
+    if isinstance(geometry, CouplerSection):
+        grad = np.zeros(3, dtype=float)
+        for index, attr in enumerate(("width_um", "gap_um", "length_um")):
+            current = float(getattr(geometry, attr))
+            higher = replace(geometry, **{attr: current + step})
+            lower = replace(geometry, **{attr: current - step})
+            span = (current + step) - (current - step)
+            grad[index] = (objective(higher) - objective(lower)) / span
+        return grad
+    if isinstance(geometry, PolygonLoop):
+        vertices = geometry.vertices
+        grad = np.zeros_like(vertices)
+        for index in np.ndindex(vertices.shape):
+            higher = vertices.copy()
+            lower = vertices.copy()
+            higher[index] += step
+            lower[index] -= step
+            span = float(higher[index] - lower[index])
+            grad[index] = (objective(PolygonLoop(higher)) - objective(PolygonLoop(lower))) / span
+        return grad
+    raise TypeError(f"no numeric gradient for {type(geometry).__name__}")
+
+
+def update_geometry(geometry: Geometry, gradient: np.ndarray, step_size: float) -> Geometry:
+    """Move against ``gradient`` by at most ``step_size`` in the largest component.
+
+    Density stays in ``[0, 1]``. Coupler width, gap, and length stay positive.
+    A polygon step that would invert or self-intersect is shortened until it
+    does not, and the previous vertices are kept if every shorter step fails.
+    """
+    grad = np.asarray(gradient, dtype=float)
+    if not np.isfinite(grad).all():
+        return copy_geometry(geometry)
+    peak = float(np.max(np.abs(grad)))
+    if peak < 1e-15 or step_size == 0.0:
+        return copy_geometry(geometry)
+    delta = float(step_size) * grad / peak
+    if isinstance(geometry, DensityField):
+        if delta.shape != geometry.rho.shape:
+            raise ValueError("density gradient must match the density shape")
+        return DensityField(np.clip(geometry.rho - delta, 0.0, 1.0), geometry.dx, geometry.origin)
+    if isinstance(geometry, CouplerSection):
+        if delta.shape != (3,):
+            raise ValueError("coupler gradient must have length 3 (width, gap, length)")
+        return replace(
+            geometry,
+            width_um=float(np.clip(geometry.width_um - delta[0], 0.05, 3.0)),
+            gap_um=float(np.clip(geometry.gap_um - delta[1], 0.02, 2.0)),
+            length_um=float(np.clip(geometry.length_um - delta[2], 0.2, 50.0)),
+        )
+    if isinstance(geometry, PolygonLoop):
+        if delta.shape != geometry.vertices.shape:
+            raise ValueError("polygon gradient must match the vertices")
+        for scale in (1.0, 0.5, 0.25, 0.1):
+            moved = PolygonLoop(geometry.vertices - scale * delta)
+            if not detect_invalid(moved).invalid:
+                return moved
+        return PolygonLoop(geometry.vertices)
+    raise TypeError(f"unsupported geometry {type(geometry).__name__}")
+
+
+def _record(step: int, objective: float, worst: float, fabrication: float, geometry: Geometry) -> dict:
+    row = {
+        "step": step,
+        "objective": float(objective),
+        "worst_case": float(worst),
+        "fabrication": float(fabrication),
+    }
+    if isinstance(geometry, CouplerSection):
+        row["width_um"] = float(geometry.width_um)
+        row["gap_um"] = float(geometry.gap_um)
+        row["length_um"] = float(geometry.length_um)
+    elif isinstance(geometry, DensityField):
+        row["fill"] = float(np.mean(geometry.rho))
+    elif isinstance(geometry, PolygonLoop):
+        row["area"] = float(signed_area(geometry.vertices))
+    return row
+
+
+def optimize_robust(
+    geometry: Geometry,
+    optical_loss,
+    rules: DesignRules,
+    scenarios,
+    *,
+    optical_and_grad=None,
+    steps: int = 20,
+    step_size: float = 0.05,
+    weights: RobustWeights | None = None,
+    beta: float = 8.0,
+    fd_step: float = 1e-4,
+) -> OptimizeResult:
+    """Minimize the worst-case optical loss plus the fabrication penalty.
+
+    ``optical_loss(geometry) -> float`` is the nominal electromagnetic
+    objective, already written so that smaller is better. A density update
+    also needs ``optical_and_grad(geometry) -> (loss, dloss/drho)`` because
+    a pixel-wise finite difference would rerun the solver once per pixel.
+    The returned geometry is the evaluated point with the lowest objective.
+    """
+    if steps < 1:
+        raise ValueError("steps must be positive")
+    chosen = _weights_of(weights)
+    items = _scenario_list(scenarios)
+    current = copy_geometry(geometry)
+    best = current
+    best_score = math.inf
+    best_eval = None
+    history: list[dict] = []
+
+    def consider(step_index: int, point: Geometry, objective: float, worst: float, fabrication: float) -> None:
+        nonlocal best, best_score, best_eval
+        history.append(_record(step_index, objective, worst, fabrication, point))
+        if objective < best_score:
+            best = point
+            best_score = objective
+            best_eval = evaluate_robust(point, optical_loss, rules, items, chosen)
+
+    if isinstance(geometry, DensityField):
+        if optical_and_grad is None:
+            raise ValueError("density optimization needs optical_and_grad(geometry) -> (loss, dloss/drho)")
+        for step in range(int(steps)):
+            objective, grad, worst, penalty = _density_objective(
+                current, optical_and_grad, rules, items, chosen, beta
+            )
+            consider(step, current, objective, worst, penalty.hard_value)
+            current = update_geometry(current, grad, step_size)
+        objective, _grad, worst, penalty = _density_objective(
+            current, optical_and_grad, rules, items, chosen, beta
+        )
+        consider(int(steps), current, objective, worst, penalty.hard_value)
+    else:
+        def objective_of(point: Geometry) -> float:
+            return _parameter_objective(point, optical_loss, rules, items, chosen)
+
+        for step in range(int(steps)):
+            objective = objective_of(current)
+            penalty = fabrication_penalty(current, rules)
+            worst, _losses, _invalid = _worst_optical(current, optical_loss, items)
+            consider(step, current, objective, worst, penalty.hard_value)
+            gradient = _numeric_gradient(current, objective_of, fd_step)
+            current = update_geometry(current, gradient, step_size)
+        objective = objective_of(current)
+        penalty = fabrication_penalty(current, rules)
+        worst, _losses, _invalid = _worst_optical(current, optical_loss, items)
+        consider(int(steps), current, objective, worst, penalty.hard_value)
+
+    if best_eval is None:
+        best_eval = evaluate_robust(best, optical_loss, rules, items, chosen)
+    return OptimizeResult(geometry=best, history=history, evaluation=best_eval)
