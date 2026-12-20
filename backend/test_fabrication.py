@@ -9,9 +9,11 @@ import numpy as np
 
 from bias_sweep import (
     compact_coupler_metrics,
+    dilation_erosion_scenarios,
     fdfd_coupler_simulator,
     make_scenarios,
     run_bias_sweep,
+    run_morphology_sweep,
 )
 from fabrication_penalty import DesignRules, fabrication_penalty, interface_curvature_penalty
 from feature_detection import analyze_features, vertex_curvatures
@@ -21,6 +23,8 @@ from geometry_bias import (
     PolygonLoop,
     apply_boundary_offset,
     detect_invalid,
+    dilate,
+    erode,
     generate_variants,
     offset_density_vjp,
     signed_area,
@@ -304,6 +308,53 @@ class BiasSweepTest(unittest.TestCase):
         self.assertTrue(sweep.results[1].invalid)
         self.assertIsNone(sweep.column("kappa")[1])
 
+    def test_dilation_and_erosion_are_independent_and_keep_the_original(self):
+        rho = np.zeros((21, 30))
+        rho[8:13, 4:26] = 1.0
+        geom = DensityField(rho, dx=1.0)
+        before = geom.rho.copy()
+        grown = dilate(geom, 2.0)
+        shrunk = erode(geom, 1.0)
+        self.assertEqual(int(np.sum(grown.rho[:, 15])), 9)
+        self.assertEqual(int(np.sum(shrunk.rho[:, 15])), 3)
+        self.assertTrue(np.array_equal(geom.rho, before))
+        self.assertTrue(np.array_equal(dilate(geom, 0.0).rho, before))
+        self.assertTrue(np.array_equal(erode(geom, 0.0).rho, before))
+        with self.assertRaises(ValueError):
+            dilate(geom, -0.1)
+        with self.assertRaises(ValueError):
+            erode(geom, -0.1)
+
+        section = CouplerSection(0.45, 0.20, length_um=2.0)
+        dilated = dilate(section, 0.02)
+        eroded = erode(section, 0.01)
+        self.assertAlmostEqual(dilated.gap_um, 0.16)
+        self.assertAlmostEqual(dilated.width_um, 0.49)
+        self.assertAlmostEqual(eroded.gap_um, 0.22)
+        self.assertAlmostEqual(eroded.width_um, 0.43)
+        self.assertEqual(section.gap_um, 0.20)
+
+    def test_morphology_sweep_uses_the_configured_radii(self):
+        section = CouplerSection(0.45, 0.20, length_um=2.0)
+        scenarios = dilation_erosion_scenarios([0.02], [0.01])
+        self.assertEqual([item.operator for item in scenarios], ["nominal", "dilate", "erode"])
+        self.assertEqual([item.radius for item in scenarios], [0.0, 0.02, 0.01])
+        sweep = run_morphology_sweep(section, dilation_radii=[0.02], erosion_radii=[0.01])
+        self.assertEqual(len(sweep.results), 3)
+        nominal, dilated, eroded = (item.metrics["kappa"] for item in sweep.results)
+        self.assertGreater(dilated, nominal)
+        self.assertGreater(nominal, eroded)
+        self.assertEqual(sweep.worst("kappa").scenario.operator, "dilate")
+        self.assertEqual(section.gap_um, 0.20)
+        only_erode = run_morphology_sweep(
+            section,
+            dilation_radii=[],
+            erosion_radii=[0.01, 0.02],
+            include_nominal=False,
+        )
+        self.assertEqual([item.scenario.operator for item in only_erode.results], ["erode", "erode"])
+        self.assertLess(only_erode.results[0].metrics["gap_um"], only_erode.results[1].metrics["gap_um"])
+
     def test_fdfd_simulator_uses_the_supplied_solve(self):
         rho = np.zeros((12, 12))
         rho[4:8, 4:8] = 1.0
@@ -436,6 +487,20 @@ class RobustOptimizerTest(unittest.TestCase):
         self.assertLess(min(scores), scores[0])
         self.assertEqual(section.gap_um, 0.10)
         self.assertGreater(result.evaluation.worst_case, 0.0)
+
+        morphological = optimize_robust(
+            section,
+            optical,
+            rules,
+            make_scenarios([0.0]),
+            steps=4,
+            step_size=0.02,
+            dilation_radii=[0.01],
+            erosion_radii=[0.01],
+        )
+        self.assertGreater(morphological.geometry.gap_um, section.gap_um)
+        morph_scores = [row["objective"] for row in morphological.history]
+        self.assertLess(min(morph_scores), morph_scores[0])
 
     def test_density_step_follows_the_optical_and_brush_gradients(self):
         rho = np.full((12, 12), 0.2)

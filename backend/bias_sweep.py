@@ -19,13 +19,24 @@ from geometry_bias import (
     DensityField,
     apply_boundary_offset,
     detect_invalid,
+    dilate,
+    erode,
 )
 
 
 @dataclass(frozen=True)
 class BiasScenario:
+    """One bias corner.
+
+    ``operator`` is ``offset``, ``dilate``, ``erode``, or ``nominal``.
+    Dilation and erosion use ``radius`` as a non-negative length. An offset
+    uses the signed ``offset``. ``nominal`` leaves the geometry unchanged.
+    """
+
     offset: float
     label: str
+    operator: str = "offset"
+    radius: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -68,6 +79,82 @@ class SweepResult:
             return None
         pick = min if lower_is_better else max
         return pick(valid, key=lambda result: result.metrics[metric])
+
+
+def scenario_signed_offset(scenario: BiasScenario) -> float:
+    """Signed boundary move for this scenario. Dilation is positive, erosion is negative."""
+    if scenario.operator == "nominal":
+        return 0.0
+    if scenario.operator == "dilate":
+        return float(scenario.radius)
+    if scenario.operator == "erode":
+        return -float(scenario.radius)
+    if scenario.operator == "offset":
+        return float(scenario.offset)
+    raise ValueError(f"unknown bias operator {scenario.operator!r}")
+
+
+def apply_scenario(geometry, scenario: BiasScenario, *, soft: bool = False, beta: float = 8.0):
+    """Apply one scenario's dilation, erosion, or signed offset. The input is not modified."""
+    if not isinstance(scenario, BiasScenario):
+        raise TypeError("scenario must be a BiasScenario")
+    if scenario.operator == "nominal":
+        return apply_boundary_offset(geometry, 0.0, soft=soft, beta=beta)
+    if scenario.operator == "dilate":
+        return dilate(geometry, scenario.radius, soft=soft, beta=beta)
+    if scenario.operator == "erode":
+        return erode(geometry, scenario.radius, soft=soft, beta=beta)
+    if scenario.operator == "offset":
+        return apply_boundary_offset(geometry, scenario.offset, soft=soft, beta=beta)
+    raise ValueError(f"unknown bias operator {scenario.operator!r}")
+
+
+def _radii(values, name: str) -> list[float]:
+    radii = [float(value) for value in values]
+    for radius in radii:
+        if not np.isfinite(radius) or radius < 0.0:
+            raise ValueError(f"{name} radii must be non-negative")
+    return radii
+
+
+def dilation_erosion_scenarios(
+    dilation_radii=(),
+    erosion_radii=(),
+    *,
+    include_nominal: bool = True,
+) -> list[BiasScenario]:
+    """Configurable dilation and erosion corners, in the geometry's length unit.
+
+    Dilation radii and erosion radii are independent, so a sweep can grow the
+    core by 20 nm and shrink it by 10 nm. The nominal corner is included by
+    default and is neither dilated nor eroded.
+    """
+    dilations = _radii(dilation_radii, "dilation")
+    erosions = _radii(erosion_radii, "erosion")
+    if not include_nominal and not dilations and not erosions:
+        raise ValueError("at least one dilation radius, erosion radius, or the nominal corner is required")
+    scenarios: list[BiasScenario] = []
+    if include_nominal:
+        scenarios.append(BiasScenario(offset=0.0, label="nominal", operator="nominal", radius=0.0))
+    for radius in dilations:
+        scenarios.append(
+            BiasScenario(
+                offset=radius,
+                label=f"dilate {radius:.4g} µm",
+                operator="dilate",
+                radius=radius,
+            )
+        )
+    for radius in erosions:
+        scenarios.append(
+            BiasScenario(
+                offset=-radius,
+                label=f"erode {radius:.4g} µm",
+                operator="erode",
+                radius=radius,
+            )
+        )
+    return scenarios
 
 
 def make_scenarios(offsets, labels=None) -> list[BiasScenario]:
@@ -195,7 +282,7 @@ def run_bias_sweep(geometry, scenarios, simulate=None) -> SweepResult:
     for scenario in scenario_list:
         if not isinstance(scenario, BiasScenario):
             raise TypeError("scenarios must be BiasScenario values; use make_scenarios")
-        biased = apply_boundary_offset(geometry, scenario.offset)
+        biased = apply_scenario(geometry, scenario)
         check = detect_invalid(biased, reference=geometry)
         if check.invalid:
             results.append(ScenarioResult(scenario, {}, True, check.reasons))
@@ -205,3 +292,23 @@ def run_bias_sweep(geometry, scenarios, simulate=None) -> SweepResult:
             raise TypeError("simulate must return a dict of optical metrics")
         results.append(ScenarioResult(scenario, dict(metrics), False, ()))
     return SweepResult(tuple(results))
+
+
+def run_morphology_sweep(
+    geometry,
+    dilation_radii=(),
+    erosion_radii=(),
+    simulate=None,
+    *,
+    include_nominal: bool = True,
+) -> SweepResult:
+    """Dilate and erode by each configured radius, then collect the optical metrics.
+
+    Radii are in the geometry's length unit. The two lists are independent.
+    """
+    scenarios = dilation_erosion_scenarios(
+        dilation_radii,
+        erosion_radii,
+        include_nominal=include_nominal,
+    )
+    return run_bias_sweep(geometry, scenarios, simulate)

@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from bias_sweep import BiasScenario
+from bias_sweep import BiasScenario, apply_scenario, dilation_erosion_scenarios, scenario_signed_offset
 from fabrication_penalty import DesignRules, PenaltyResult, fabrication_penalty
 from feature_detection import vertex_curvatures
 from geometry_bias import (
@@ -28,9 +28,10 @@ from geometry_bias import (
     DensityField,
     Geometry,
     PolygonLoop,
-    apply_boundary_offset,
     copy_geometry,
     detect_invalid,
+    dilate_density_vjp,
+    erode_density_vjp,
     offset_density_vjp,
     signed_area,
 )
@@ -91,11 +92,34 @@ def _weights_of(weights: RobustWeights | None) -> RobustWeights:
 
 def _scenario_list(scenarios) -> list[BiasScenario]:
     items = list(scenarios)
-    if not items:
-        raise ValueError("at least one bias scenario is required")
     for item in items:
         if not isinstance(item, BiasScenario):
             raise TypeError("scenarios must be BiasScenario values; use make_scenarios")
+    return items
+
+
+def _configured_scenarios(scenarios, dilation_radii, erosion_radii) -> list[BiasScenario]:
+    """Offset scenarios, plus any dilation and erosion radii the caller configured.
+
+    A nominal corner already present in ``scenarios`` is not added again.
+    """
+    items = _scenario_list(scenarios)
+    dilations = list(dilation_radii)
+    erosions = list(erosion_radii)
+    if dilations or erosions:
+        has_nominal = any(
+            item.operator == "nominal" or (item.operator == "offset" and item.offset == 0.0)
+            for item in items
+        )
+        items.extend(
+            dilation_erosion_scenarios(
+                dilations,
+                erosions,
+                include_nominal=not has_nominal,
+            )
+        )
+    if not items:
+        raise ValueError("at least one bias scenario is required")
     return items
 
 
@@ -103,7 +127,7 @@ def _worst_optical(geometry: Geometry, optical_loss, scenarios: list[BiasScenari
     losses: list[float] = []
     invalid = 0
     for scenario in scenarios:
-        biased = apply_boundary_offset(geometry, scenario.offset)
+        biased = apply_scenario(geometry, scenario)
         check = detect_invalid(biased, reference=geometry)
         if check.invalid:
             invalid += 1
@@ -160,18 +184,29 @@ def evaluate_robust(
     )
 
 
+def _scenario_density_vjp(geometry: DensityField, scenario: BiasScenario, beta: float, upstream: np.ndarray) -> np.ndarray:
+    """Chain ∂loss/∂(biased density) back through dilation, erosion, or a signed offset."""
+    radius_px = float(scenario.radius) / geometry.dx
+    if scenario.operator == "dilate":
+        return dilate_density_vjp(geometry.rho, radius_px, beta, upstream)
+    if scenario.operator == "erode":
+        return erode_density_vjp(geometry.rho, radius_px, beta, upstream)
+    signed_px = scenario_signed_offset(scenario) / geometry.dx
+    return offset_density_vjp(geometry.rho, signed_px, beta, upstream)
+
+
 def _density_objective(geometry: DensityField, optical_and_grad, rules, scenarios, weights, beta):
     losses = []
     grads = []
     for scenario in scenarios:
-        biased = apply_boundary_offset(geometry, scenario.offset, soft=True, beta=beta)
+        biased = apply_scenario(geometry, scenario, soft=True, beta=beta)
         loss, upstream = optical_and_grad(biased)
         if upstream is None:
             raise ValueError("optical_and_grad must return (loss, dloss/drho) for a density")
         upstream = np.asarray(upstream, dtype=float)
         if upstream.shape != geometry.rho.shape:
             raise ValueError("optical gradient must match the density shape")
-        chain = offset_density_vjp(geometry.rho, scenario.offset / geometry.dx, beta, upstream)
+        chain = _scenario_density_vjp(geometry, scenario, beta, upstream)
         losses.append(float(loss))
         grads.append(chain)
     worst = max(losses)
@@ -290,6 +325,8 @@ def optimize_robust(
     weights: RobustWeights | None = None,
     beta: float = 8.0,
     fd_step: float = 1e-4,
+    dilation_radii=(),
+    erosion_radii=(),
 ) -> OptimizeResult:
     """Minimize the worst-case optical loss plus the fabrication penalty.
 
@@ -298,11 +335,15 @@ def optimize_robust(
     also needs ``optical_and_grad(geometry) -> (loss, dloss/drho)`` because
     a pixel-wise finite difference would rerun the solver once per pixel.
     The returned geometry is the evaluated point with the lowest objective.
+
+    ``dilation_radii`` and ``erosion_radii`` add morphological corners on top
+    of ``scenarios``. Either radius list may be omitted. The two lists are
+    independent, and the nominal geometry is scored once.
     """
     if steps < 1:
         raise ValueError("steps must be positive")
     chosen = _weights_of(weights)
-    items = _scenario_list(scenarios)
+    items = _configured_scenarios(scenarios, dilation_radii, erosion_radii)
     current = copy_geometry(geometry)
     best = current
     best_score = math.inf

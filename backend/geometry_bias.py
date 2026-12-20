@@ -260,6 +260,52 @@ def offset_coupler(section: CouplerSection, offset: float) -> CouplerSection:
     )
 
 
+def _radius(radius: float, name: str) -> float:
+    value = float(radius)
+    if not np.isfinite(value) or value < 0.0:
+        raise ValueError(f"{name} radius must be a non-negative length")
+    return value
+
+
+def dilate(geometry: Geometry, radius: float, *, soft: bool = False, beta: float = 8.0) -> Geometry:
+    """Morphological dilation by a disk of ``radius``.
+    Every core pixel grows out to ``radius``. On a coupler that is the same
+    sidewall move as a positive offset of ``radius``: the guides widen and
+    the gap closes. ``radius`` is in the geometry's length unit. Zero returns
+    a copy. The input is not modified.
+    """
+    return apply_boundary_offset(geometry, _radius(radius, "dilation"), soft=soft, beta=beta)
+
+
+def erode(geometry: Geometry, radius: float, *, soft: bool = False, beta: float = 8.0) -> Geometry:
+    """Morphological erosion by a disk of ``radius``.
+    Core that cannot hold the disk is removed. On a coupler the guides narrow
+    and the gap opens. ``radius`` is in the geometry's length unit. Zero
+    returns a copy. The input is not modified.
+    """
+    return apply_boundary_offset(geometry, -_radius(radius, "erosion"), soft=soft, beta=beta)
+
+
+def dilate_density_vjp(
+    rho: np.ndarray,
+    radius_px: float,
+    beta: float,
+    upstream: np.ndarray,
+) -> np.ndarray:
+    """∂J/∂ρ for a loss that depends on the smooth dilation of ``rho``."""
+    return offset_density_vjp(rho, _radius(radius_px, "dilation"), beta, upstream)
+
+
+def erode_density_vjp(
+    rho: np.ndarray,
+    radius_px: float,
+    beta: float,
+    upstream: np.ndarray,
+) -> np.ndarray:
+    """∂J/∂ρ for a loss that depends on the smooth erosion of ``rho``."""
+    return offset_density_vjp(rho, -_radius(radius_px, "erosion"), beta, upstream)
+
+
 def apply_boundary_offset(
     geometry: Geometry,
     offset: float,
