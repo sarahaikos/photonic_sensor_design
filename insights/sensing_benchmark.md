@@ -6,7 +6,7 @@ is Δλ/Δn. The figure of merit is S divided by the linewidth λ/Q.
 
 ## Setup
 
-- Ring radius 2.0 μm, width 450 nm, grid 25 nm.
+- Ring radius 2.0 μm, width 450 nm, grid 10 nm.
 - Design cladding n = 1.33, index step Δn = 0.01.
 - Process corners: eroded / nominal / dilated at ±20 nm.
 - Monte Carlo: 6 normal sidewall offsets.
@@ -14,24 +14,24 @@ is Δλ/Δn. The figure of merit is S divided by the linewidth λ/Q.
 
 ## Nominal sensor
 
-- Wavelength 1547.35 nm FDFD, 1547.35 nm FDTD.
-- Sensitivity 144.0 nm/RIU FDFD, 143.8 nm/RIU FDTD.
-- FOM 174.8 FDFD, 183.1 FDTD.
-- Loaded Q 1878 FDFD, 1970 FDTD.
+- Wavelength 1543.46 nm FDFD, 1543.46 nm FDTD.
+- Sensitivity 43.4 nm/RIU FDFD, 43.7 nm/RIU FDTD.
+- FOM 51.2 FDFD, 51.7 FDTD.
+- Loaded Q 1821 FDFD, 1827 FDTD.
 
 ## Corners
 
 | Corner | Offset (nm) | λ FDFD (nm) | S FDFD | S FDTD | FOM FDFD | FOM FDTD |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| eroded | -20.0 | 1565.72 | 925.2 | 925.2 | 4379.1 | 4446.4 |
-| nominal | 0.0 | 1547.35 | 144.0 | 143.8 | 174.8 | 183.1 |
-| dilated | 20.0 | 1583.88 | 592.0 | 592.0 | 1330.9 | 1319.4 |
+| eroded | -20.0 | 1483.00 | 50.3 | 50.5 | 59.6 | 59.6 |
+| nominal | 0.0 | 1543.46 | 43.4 | 43.7 | 51.2 | 51.7 |
+| dilated | 20.0 | 1596.13 | 37.8 | 38.7 | 44.5 | 45.3 |
 
 ## Stability
 
-- Sensitivity FDFD: mean 399.7 nm/RIU, std 325.9, worst relative move from nominal 567.8%.
-- FOM FDFD: mean 1413.7, std 1923.5, worst relative move from nominal 3018.4%.
-- FDTD vs FDFD sensitivity: mean relative gap 0.09%, max 0.15%.
+- Sensitivity FDFD: mean 43.6 nm/RIU, std 4.8, worst relative move from nominal 20.0%.
+- FOM FDFD: mean 51.5, std 5.8, worst relative move from nominal 20.5%.
+- FDTD vs FDFD sensitivity: mean relative gap 1.10%, max 2.40%.
 
 ## Files
 

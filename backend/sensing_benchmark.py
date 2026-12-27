@@ -6,9 +6,11 @@ cladding index and at a small index step. Sensitivity is the wavelength
 shift per RIU. The figure of merit is that sensitivity divided by the
 linewidth λ/Q.
 
-A hard 20 nm bias can hop the nearest 1550 nm resonance onto another
-azimuthal order. The tracker therefore keeps the mode with the largest
-overlap against the previous field, including after a cladding step.
+A hard 20 nm bias can move the resonance by tens of nanometres, far enough
+that the nearest 1550 nm eigenvalue is another azimuthal order. The tracker
+therefore searches a wide set of modes and keeps the field with the largest
+overlap against the previous geometry, including after a cladding step.
+The 10 nm grid resolves those 20 nm sidewall corners.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ from geometry_bias import DensityField, apply_boundary_offset, detect_invalid
 from monte_carlo import ProcessModel, Variation, manufacturing_samples
 
 
-DX_UM = 0.025
+DX_UM = 0.010
 RADIUS_UM = 2.0
 WIDTH_UM = 0.45
 PAD_UM = 0.50
@@ -46,9 +48,9 @@ BIAS_UM = 0.020
 MC_SAMPLES = 6
 MC_SCALE_UM = 0.015
 MC_SEED = 4
-FDTD_STEPS = 1200
-FDTD_SKIP = 300
-MODE_COUNT = 16
+FDTD_STEPS = 3000
+FDTD_SKIP = 750
+MODE_COUNT = 48
 CFL = 0.45
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -87,7 +89,9 @@ def _overlap(left, right) -> float:
     return abs(float(np.dot(a, b)) / denom)
 
 
-def _pick_mode(eps, spacing, omega: float, prefer, k: int = MODE_COUNT):
+def _pick_mode(eps, spacing, omega: float, prefer, k: int | None = None):
+    if k is None:
+        k = MODE_COUNT
     ops = yee_operators(eps.shape, spacing, bc="pec")
     laplace = -(ops.Dxb @ ops.Dxf + ops.Dyb @ ops.Dyf).astype(np.float64)
     mass = (MU0 * EPS0) * sparse.diags(np.asarray(eps, dtype=float).ravel())
@@ -125,6 +129,7 @@ def solve_fdfd_tracked(
         spacing = (DX_UM * 1e-6, DX_UM * 1e-6)
     omega = float(omega_target)
     prefer = None if mode is None else np.asarray(mode, dtype=float)
+    carried = prefer
     eps = permittivity_at(grid, weight, pole, omega)
     eig, ez, overlap = _pick_mode(eps, spacing, omega, prefer)
     query = eig
@@ -137,6 +142,8 @@ def solve_fdfd_tracked(
         query = eig
     else:
         omega = eig
+    if carried is not None:
+        overlap = _overlap(carried, ez)
     omega, gamma = _complex_pole(grid, weight, pole, eps, ez, omega)
     q = None if abs(gamma) <= 1e-30 * omega else float(omega / (2.0 * abs(gamma)))
     return {
