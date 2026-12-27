@@ -6,7 +6,7 @@ from circuit import analyze_circuit
 from coupler import analyze_coupler
 from detector import analyze_detector
 from fdtd.setup import run_fdtd
-from inverse.pipeline import Stack, SystemObjective, run_inverse
+from inverse.pipeline import Stack, SystemObjective, run_inverse, run_ring_inverse
 from ring import analyze_ring
 from topology import run_robustness_sweep, run_topology
 from waveguide import analyze_waveguide
@@ -185,6 +185,7 @@ class InverseInput(BaseModel):
     thermal_lambda_weight: float = Field(default=0.0, ge=0)
     thermal_kappa_weight: float = Field(default=0.0, ge=0)
     lod_weight: float = Field(default=0.0, ge=0)
+    fom_weight: float = Field(default=0.0, ge=0)
     fabrication_aware: bool = True
     dilation_radius_um: float = Field(default=0.02, ge=0)
     erosion_radius_um: float = Field(default=0.02, ge=0)
@@ -212,11 +213,58 @@ def inverse_design(payload: InverseInput):
             thermal_lambda_weight=payload.thermal_lambda_weight,
             thermal_kappa_weight=payload.thermal_kappa_weight,
             lod_weight=payload.lod_weight,
+            fom_weight=payload.fom_weight,
             kappa_weight=payload.kappa_weight,
             kappa_target=payload.kappa_target,
         ),
         steps=payload.steps,
         step_size=payload.step_size,
+        fabrication_aware=payload.fabrication_aware,
+        dilation_radius=payload.dilation_radius_um,
+        erosion_radius=payload.erosion_radius_um,
+        fabrication_weight=payload.fabrication_weight,
+    )
+
+
+@app.post("/api/inverse/ring")
+def ring_inverse_design(payload: InverseInput):
+    """Tune ring radius and couplers against eroded, nominal, and dilated copies."""
+    sensing = (
+        payload.sensitivity_weight
+        or payload.q_weight
+        or payload.extinction_weight
+        or payload.thermal_lambda_weight
+        or payload.thermal_kappa_weight
+        or payload.lod_weight
+        or payload.fom_weight
+    )
+    objective = None
+    if sensing:
+        objective = SystemObjective(
+            sensitivity_weight=payload.sensitivity_weight,
+            q_weight=payload.q_weight,
+            q_target=payload.q_target,
+            extinction_weight=payload.extinction_weight,
+            extinction_target_db=payload.extinction_target_db,
+            thermal_lambda_weight=payload.thermal_lambda_weight,
+            thermal_kappa_weight=payload.thermal_kappa_weight,
+            lod_weight=payload.lod_weight,
+            fom_weight=payload.fom_weight,
+            kappa_weight=payload.kappa_weight,
+            kappa_target=payload.kappa_target,
+        )
+    return run_ring_inverse(
+        Stack(
+            width_nm=payload.width_nm,
+            height_nm=payload.height_nm,
+            wavelength_nm=payload.wavelength_nm,
+            n_clad=payload.n_clad,
+            polarization=payload.polarization,
+        ),
+        config=payload.config,
+        objective=objective,
+        steps=payload.steps,
+        step_size=min(payload.step_size, 0.015),
         fabrication_aware=payload.fabrication_aware,
         dilation_radius=payload.dilation_radius_um,
         erosion_radius=payload.erosion_radius_um,

@@ -16,6 +16,7 @@ from inverse.pipeline import (
     inner_tune,
     realize_sensor,
     run_inverse,
+    run_ring_inverse,
 )
 
 
@@ -215,6 +216,75 @@ class PipelineTest(unittest.TestCase):
         legal = evaluate_realizations(graph, Stack(), SystemObjective(kappa_target=0.1))
         self.assertGreater(tight["fabrication"], legal["fabrication"])
         self.assertGreater(tight["realizations"]["nominal"]["fabrication"], 0.0)
+
+    def test_sidewall_bias_changes_the_ring_hole_and_the_guide_width(self):
+        graph = sensor_graph("all-pass")
+        stack = Stack()
+        dilated, dilated_stack, invalid = realize_sensor(graph, stack, 0.02)
+        eroded, eroded_stack, eroded_invalid = realize_sensor(graph, stack, -0.02)
+        self.assertFalse(invalid)
+        self.assertFalse(eroded_invalid)
+        self.assertAlmostEqual(dilated.nodes["ring"].params["radius_um"], 10.0)
+        self.assertAlmostEqual(eroded.nodes["ring"].params["radius_um"], 10.0)
+        joint = evaluate_realizations(graph, stack, SystemObjective(fom_weight=1.0, kappa_weight=0.0))
+        nom = joint["realizations"]["nominal"]
+        dil = joint["realizations"]["dilated"]
+        ero = joint["realizations"]["eroded"]
+        self.assertAlmostEqual(nom["inner_radius_um"], 10.0 - 0.5 * 0.45)
+        self.assertLess(dil["inner_radius_um"], nom["inner_radius_um"])
+        self.assertGreater(ero["inner_radius_um"], nom["inner_radius_um"])
+        self.assertIsNotNone(nom["metrics"]["fom"])
+        self.assertGreater(nom["metrics"]["fom"], 1.0)
+        self.assertNotAlmostEqual(dil["metrics"]["fom"], nom["metrics"]["fom"])
+        closed, _stack, closed_invalid = realize_sensor(graph, Stack(width_nm=450.0), 10.0)
+        self.assertTrue(closed_invalid)
+        self.assertEqual(closed.nodes["ring"].params["radius_um"], 10.0)
+
+    def test_a_tighter_ring_bend_raises_the_curvature_penalty(self):
+        wide = sensor_graph("all-pass")
+        tight = sensor_graph("all-pass")
+        tight.nodes["ring"].params["radius_um"] = 0.6
+        objective = SystemObjective(kappa_weight=0.0, fom_weight=1.0)
+        loose = evaluate_realizations(wide, Stack(), objective)
+        bent = evaluate_realizations(tight, Stack(), objective)
+        self.assertGreater(bent["fabrication"], loose["fabrication"])
+
+    def test_ring_inverse_loop_scores_corners_and_moves_the_radius(self):
+        graph = sensor_graph("all-pass")
+        graph.nodes["ring"].params["radius_um"] = 6.0
+        objective = SystemObjective(
+            kappa_weight=2000.0,
+            kappa_target=0.003,
+            match_critical=True,
+            fom_weight=1.0,
+            extinction_weight=50.0,
+            extinction_target_db=10.0,
+        )
+        start = evaluate_realizations(graph, Stack(), objective)
+        result = run_ring_inverse(
+            graphs=[graph],
+            objective=objective,
+            steps=16,
+            step_size=0.015,
+        )
+        radius = next(row for row in result["parameters"]["device"] if row["key"] == "radius_um")
+        self.assertEqual(result["loop"], "ring")
+        self.assertTrue(result["fabrication_aware"])
+        self.assertEqual(set(result["realizations"]), {"eroded", "nominal", "dilated"})
+        self.assertFalse(radius["frozen"])
+        self.assertNotAlmostEqual(radius["value"], radius["initial"])
+        self.assertLess(result["loss"], result["initial_loss"])
+        self.assertLess(result["loss"], start["objective"])
+        self.assertGreater(result["metrics"]["fom"], 1.0)
+        self.assertGreater(result["realizations"]["nominal"]["fom"], 1.0)
+        self.assertGreater(result["metrics"]["extinction_db"], 3.0)
+        critical = result["metrics"]["kappa_critical"]
+        self.assertLess(abs(result["metrics"]["kappa"] - critical) / critical, 0.75)
+        self.assertIsNotNone(result["realizations"]["eroded"]["inner_radius_um"])
+        self.assertLess(
+            result["realizations"]["dilated"]["inner_radius_um"],
+            result["realizations"]["eroded"]["inner_radius_um"],
+        )
 
 
 if __name__ == "__main__":
