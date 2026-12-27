@@ -37,6 +37,7 @@ from fdtd_soi import bend_loss_db_per_cm, coupler_kappa0, mode_fdtd
 from geometry_bias import CouplerSection, detect_invalid
 from inverse.graph import PhotonicGraph, sensor_graph
 from inverse.parameters import ParameterSet, bind, system_specs
+from monte_carlo import ProcessModel, Variation, estimated_yield, manufacturing_samples
 from ring import analyze_ring, kappa_for_critical
 from thermo import (
     CORNERS_K,
@@ -72,6 +73,10 @@ _MFS_UM = 0.15
 _BIAS_UM = 0.02
 _MIN_RADIUS_UM = 1.0
 _FABRICATION_WEIGHT = 0.25
+_YIELD_SAMPLES = 24
+_YIELD_SEED = 0
+_FAB_PASS = 1e-12
+_CORNER_ORDER = ("eroded", "nominal", "dilated")
 
 
 @dataclass(frozen=True)
@@ -267,6 +272,146 @@ def evaluate_realizations(
         "fabrication": float(worst_fab),
         "realizations": rows,
         "nominal": rows.get("nominal", {}).get("metrics", {}),
+    }
+
+
+def _corner_passed(row: dict) -> bool:
+    """A corner passes when the copy is valid, guided, and meets the foundry MFS."""
+    if row.get("invalid"):
+        return False
+    fabrication = row.get("fabrication")
+    if fabrication is None or not np.isfinite(fabrication) or float(fabrication) > _FAB_PASS:
+        return False
+    metrics = row.get("metrics") or {}
+    return not metrics.get("error")
+
+
+def sensor_layout(
+    graph: PhotonicGraph,
+    stack: Stack,
+    joint: dict | None = None,
+) -> dict:
+    """Drawn sensor: nominal stack plus eroded / nominal / dilated copies."""
+    coupler_id = graph.bus_coupler_id()
+    coupler = None if coupler_id is None else graph.nodes[coupler_id]
+    rings = [node for node in graph.nodes.values() if node.kind == "ring"]
+    ring = rings[0] if rings else None
+    length_um = None if coupler is None else float(coupler.params["length_um"])
+    corners: dict[str, dict] = {}
+    if joint is not None:
+        for name in _CORNER_ORDER:
+            row = joint["realizations"].get(name)
+            if row is None:
+                continue
+            corners[name] = {
+                "width_nm": float(row["width_nm"]),
+                "gap_nm": None if row["gap_nm"] is None else float(row["gap_nm"]),
+                "radius_um": None if row.get("radius_um") is None else float(row["radius_um"]),
+                "inner_radius_um": None
+                if row.get("inner_radius_um") is None
+                else float(row["inner_radius_um"]),
+                "length_um": length_um,
+                "invalid": bool(row["invalid"]),
+            }
+    if "nominal" not in corners:
+        width_nm = float(stack.width_nm)
+        radius_um = None if ring is None else float(ring.params["radius_um"])
+        corners["nominal"] = {
+            "width_nm": width_nm,
+            "gap_nm": None if coupler is None else float(coupler.params["gap_nm"]),
+            "radius_um": radius_um,
+            "inner_radius_um": None if radius_um is None else radius_um - 0.5 * width_nm * 1e-3,
+            "length_um": length_um,
+            "invalid": False,
+        }
+    return {
+        "config": None if ring is None else str(ring.params.get("config", "all-pass")),
+        "width_nm": float(stack.width_nm),
+        "height_nm": float(stack.height_nm),
+        "wavelength_nm": float(stack.wavelength_nm),
+        "corners": corners,
+    }
+
+
+def estimate_sensor_yield(
+    graph: PhotonicGraph,
+    stack: Stack,
+    *,
+    rules: DesignRules | None = None,
+    dilation_radius: float = _BIAS_UM,
+    erosion_radius: float = _BIAS_UM,
+    samples: int = _YIELD_SAMPLES,
+    seed: int = _YIELD_SEED,
+    joint: dict | None = None,
+) -> dict:
+    """Design-rule yield of the finished sensor under sidewall bias.
+
+    The three lithography corners are scored first. Monte Carlo then draws
+    normal sidewall offsets with a scale equal to the larger bias radius.
+    A sample passes when the copy is valid, guided, and the MFS penalty is zero.
+    Invalid layouts count as failures.
+    """
+    rules = default_design_rules() if rules is None else rules
+    if joint is None:
+        joint = evaluate_realizations(
+            graph,
+            stack,
+            SystemObjective(),
+            rules=rules,
+            dilation_radius=dilation_radius,
+            erosion_radius=erosion_radius,
+        )
+    corners = []
+    for name in _CORNER_ORDER:
+        row = joint["realizations"][name]
+        corners.append(
+            {
+                "name": name,
+                "passed": _corner_passed(row),
+                "invalid": bool(row["invalid"]),
+                "fabrication": float(row["fabrication"]),
+                "width_nm": float(row["width_nm"]),
+                "gap_nm": None if row["gap_nm"] is None else float(row["gap_nm"]),
+                "radius_um": None if row.get("radius_um") is None else float(row["radius_um"]),
+                "inner_radius_um": None
+                if row.get("inner_radius_um") is None
+                else float(row["inner_radius_um"]),
+            }
+        )
+    corner_pass = sum(1 for corner in corners if corner["passed"])
+    scale = max(float(dilation_radius), float(erosion_radius), 0.0)
+    if scale <= 0.0:
+        scale = _BIAS_UM
+    count = max(1, int(samples))
+    model = ProcessModel(
+        variations=(Variation("offset", "normal", loc=0.0, scale=scale),),
+        seed=int(seed),
+    )
+    draws = manufacturing_samples(model, count)
+    flags = np.zeros(count, dtype=bool)
+    n_invalid = 0
+    for index, offset in enumerate(draws[:, 0]):
+        realized, biased_stack, invalid = realize_sensor(graph, stack, float(offset))
+        if invalid:
+            n_invalid += 1
+            continue
+        metrics = forward(realized, biased_stack)
+        if metrics.get("error"):
+            continue
+        fabrication = sensor_fabrication(realized, biased_stack, rules)
+        flags[index] = bool(np.isfinite(fabrication) and float(fabrication) <= _FAB_PASS)
+    n_pass = int(np.count_nonzero(flags))
+    return {
+        "yield_fraction": estimated_yield(flags),
+        "n": count,
+        "n_pass": n_pass,
+        "n_invalid": n_invalid,
+        "corner_pass": int(corner_pass),
+        "corner_n": len(corners),
+        "corners": corners,
+        "offset_scale_um": float(scale),
+        "dilation_radius_um": float(dilation_radius),
+        "erosion_radius_um": float(erosion_radius),
     }
 
 
@@ -528,32 +673,52 @@ def inner_tune(
         "steps": int(steps) if initial.size else 0,
         "fabrication_aware": bool(fabrication_aware),
     }
-    if joint is not None:
-        result["worst_case"] = joint["worst_case"]
-        result["fabrication"] = joint["fabrication"]
-        result["realizations"] = {
-            name: {
-                "optical": row["optical"],
-                "fabrication": row["fabrication"],
-                "invalid": row["invalid"],
-                "gap_nm": row["gap_nm"],
-                "width_nm": row["width_nm"],
-                "kappa": None if row["metrics"].get("kappa") is None else float(row["metrics"]["kappa"]),
-            }
-            for name, row in joint["realizations"].items()
+    report_joint = joint
+    if report_joint is None:
+        report_joint = evaluate_realizations(
+            tuned,
+            stack,
+            objective,
+            rules=rules,
+            dilation_radius=dilation_radius,
+            erosion_radius=erosion_radius,
+            fabrication_weight=fabrication_weight,
+        )
+    result["worst_case"] = report_joint["worst_case"]
+    result["fabrication"] = report_joint["fabrication"]
+    result["realizations"] = {
+        name: {
+            "optical": row["optical"],
+            "fabrication": row["fabrication"],
+            "invalid": row["invalid"],
+            "gap_nm": row["gap_nm"],
+            "width_nm": row["width_nm"],
+            "kappa": None if row["metrics"].get("kappa") is None else float(row["metrics"]["kappa"]),
         }
-        for name, row in result["realizations"].items():
-            src = joint["realizations"][name]
-            metrics_row = src["metrics"]
-            row["radius_um"] = src.get("radius_um")
-            row["inner_radius_um"] = src.get("inner_radius_um")
-            row["q"] = None if metrics_row.get("q") is None else float(metrics_row["q"])
-            row["sensitivity_nm_per_riu"] = (
-                None
-                if metrics_row.get("sensitivity_nm_per_riu") is None
-                else float(metrics_row["sensitivity_nm_per_riu"])
-            )
-            row["fom"] = None if metrics_row.get("fom") is None else float(metrics_row["fom"])
+        for name, row in report_joint["realizations"].items()
+    }
+    for name, row in result["realizations"].items():
+        src = report_joint["realizations"][name]
+        metrics_row = src["metrics"]
+        row["radius_um"] = src.get("radius_um")
+        row["inner_radius_um"] = src.get("inner_radius_um")
+        row["q"] = None if metrics_row.get("q") is None else float(metrics_row["q"])
+        row["sensitivity_nm_per_riu"] = (
+            None
+            if metrics_row.get("sensitivity_nm_per_riu") is None
+            else float(metrics_row["sensitivity_nm_per_riu"])
+        )
+        row["fom"] = None if metrics_row.get("fom") is None else float(metrics_row["fom"])
+        row["passed"] = _corner_passed(src)
+    result["layout"] = sensor_layout(tuned, stack, report_joint)
+    result["yield"] = estimate_sensor_yield(
+        tuned,
+        stack,
+        rules=rules,
+        dilation_radius=dilation_radius,
+        erosion_radius=erosion_radius,
+        joint=report_joint,
+    )
     return result
 
 
@@ -625,6 +790,9 @@ def run_inverse(
         "worst_case": winner.get("worst_case"),
         "fabrication": winner.get("fabrication"),
         "realizations": winner.get("realizations"),
+        "layout": winner.get("layout"),
+        "yield": winner.get("yield"),
+        "history": winner.get("history"),
     }
 
 

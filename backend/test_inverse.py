@@ -286,6 +286,32 @@ class PipelineTest(unittest.TestCase):
             result["realizations"]["eroded"]["inner_radius_um"],
         )
 
+    def test_inverse_reports_layout_and_design_rule_yield(self):
+        result = run_inverse(steps=1, step_size=0.01)
+        self.assertIn("layout", result)
+        self.assertEqual(set(result["layout"]["corners"]), {"eroded", "nominal", "dilated"})
+        self.assertGreater(
+            result["layout"]["corners"]["dilated"]["width_nm"],
+            result["layout"]["corners"]["eroded"]["width_nm"],
+        )
+        self.assertLess(
+            result["layout"]["corners"]["dilated"]["gap_nm"],
+            result["layout"]["corners"]["eroded"]["gap_nm"],
+        )
+        report = result["yield"]
+        self.assertGreaterEqual(report["yield_fraction"], 0.0)
+        self.assertLessEqual(report["yield_fraction"], 1.0)
+        self.assertEqual(report["n_pass"] + (report["n"] - report["n_pass"]), report["n"])
+        self.assertEqual(report["corner_n"], 3)
+        self.assertEqual(len(report["corners"]), 3)
+        self.assertAlmostEqual(report["yield_fraction"], report["n_pass"] / report["n"])
+
+        tight = sensor_graph("all-pass")
+        tight.nodes["cpl"].params["gap_nm"] = 80.0
+        failed = run_inverse(graphs=[tight], steps=1, step_size=0.01)
+        self.assertLess(failed["yield"]["yield_fraction"], result["yield"]["yield_fraction"])
+        self.assertLess(failed["yield"]["corner_pass"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

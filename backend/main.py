@@ -6,6 +6,7 @@ from circuit import analyze_circuit
 from coupler import analyze_coupler
 from detector import analyze_detector
 from fdtd.setup import run_fdtd
+from inverse.graph import GraphError, from_devices
 from inverse.pipeline import Stack, SystemObjective, run_inverse, run_ring_inverse
 from ring import analyze_ring
 from topology import run_robustness_sweep, run_topology
@@ -190,6 +191,17 @@ class InverseInput(BaseModel):
     dilation_radius_um: float = Field(default=0.02, ge=0)
     erosion_radius_um: float = Field(default=0.02, ge=0)
     fabrication_weight: float = Field(default=0.25, ge=0)
+    devices: list[dict] = Field(default_factory=list)
+
+
+def _inverse_graphs(payload: InverseInput):
+    if not payload.devices:
+        return None
+    name = "placement" if payload.config == "both" else f"{payload.config} sensor"
+    try:
+        return [from_devices(payload.devices, name=name)]
+    except GraphError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/inverse")
@@ -204,6 +216,7 @@ def inverse_design(payload: InverseInput):
             polarization=payload.polarization,
         ),
         config=payload.config,
+        graphs=_inverse_graphs(payload),
         objective=SystemObjective(
             sensitivity_weight=payload.sensitivity_weight,
             q_weight=payload.q_weight,
@@ -262,6 +275,7 @@ def ring_inverse_design(payload: InverseInput):
             polarization=payload.polarization,
         ),
         config=payload.config,
+        graphs=_inverse_graphs(payload),
         objective=objective,
         steps=payload.steps,
         step_size=min(payload.step_size, 0.015),

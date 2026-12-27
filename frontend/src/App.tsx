@@ -402,6 +402,122 @@ type TopologySweep = {
   error?: string;
 };
 
+type InverseLoop = "ring" | "coupler";
+type InverseConfig = "all-pass" | "add-drop" | "both";
+type InverseCornerName = "eroded" | "nominal" | "dilated";
+
+type InverseRealization = {
+  optical: number;
+  fabrication: number;
+  invalid: boolean;
+  passed?: boolean;
+  gap_nm: number | null;
+  width_nm: number;
+  kappa: number | null;
+  radius_um?: number | null;
+  inner_radius_um?: number | null;
+  q?: number | null;
+  sensitivity_nm_per_riu?: number | null;
+  fom?: number | null;
+};
+
+type InverseLayoutCorner = {
+  width_nm: number;
+  gap_nm: number | null;
+  radius_um: number | null;
+  inner_radius_um: number | null;
+  length_um: number | null;
+  invalid: boolean;
+};
+
+type InverseLayout = {
+  config: string | null;
+  width_nm: number;
+  height_nm: number;
+  wavelength_nm: number;
+  corners: Partial<Record<InverseCornerName, InverseLayoutCorner>>;
+};
+
+type InverseYieldCorner = {
+  name: InverseCornerName | string;
+  passed: boolean;
+  invalid: boolean;
+  fabrication: number;
+  width_nm: number;
+  gap_nm: number | null;
+  radius_um: number | null;
+  inner_radius_um: number | null;
+};
+
+type InverseYield = {
+  yield_fraction: number;
+  n: number;
+  n_pass: number;
+  n_invalid: number;
+  corner_pass: number;
+  corner_n: number;
+  corners: InverseYieldCorner[];
+  offset_scale_um: number;
+  dilation_radius_um: number;
+  erosion_radius_um: number;
+};
+
+type InverseDeviceParam = {
+  node_id: string | null;
+  key: string | null;
+  value: number;
+  initial: number;
+  frozen: boolean;
+};
+
+type InverseGraphDevice = {
+  id?: string;
+  type: string;
+  gap_nm?: number;
+  length_um?: number;
+  radius_um?: number;
+  config?: RingConfig;
+};
+
+type InverseResult = {
+  selected: string;
+  loss: number;
+  initial_loss: number;
+  metrics: {
+    error?: string | null;
+    kappa?: number | null;
+    gap_nm?: number | null;
+    coupler_length_um?: number | null;
+    q?: number | null;
+    sensitivity_nm_per_riu?: number | null;
+    extinction_db?: number | null;
+    fom?: number | null;
+    resonance_nm?: number | null;
+    kappa_critical?: number | null;
+  };
+  parameters: { device: InverseDeviceParam[] };
+  graph: { name: string; devices: InverseGraphDevice[] };
+  candidates?: { history?: number[]; selected?: boolean }[];
+  history?: number[];
+  fabrication_aware: boolean;
+  worst_case?: number | null;
+  fabrication?: number | null;
+  realizations?: Partial<Record<InverseCornerName, InverseRealization>> | null;
+  layout?: InverseLayout | null;
+  yield?: InverseYield | null;
+  loop?: string;
+};
+
+type InverseSettings = {
+  loop: InverseLoop;
+  config: InverseConfig;
+  steps: number;
+  fabricationAware: boolean;
+  dilationUm: number;
+  erosionUm: number;
+  fabricationWeight: number;
+};
+
 type CriticalCoupling = {
   kappa: number;
   a: number;
@@ -835,6 +951,17 @@ export default function App() {
   const [topologyBusy, setTopologyBusy] = useState(false);
   const [topologySweep, setTopologySweep] = useState<TopologySweep | null>(null);
   const [topologySweepBusy, setTopologySweepBusy] = useState(false);
+  const [inverseRun, setInverseRun] = useState<InverseResult | null>(null);
+  const [inverseBusy, setInverseBusy] = useState(false);
+  const [inverseSettings, setInverseSettings] = useState<InverseSettings>({
+    loop: "ring",
+    config: "all-pass",
+    steps: 12,
+    fabricationAware: true,
+    dilationUm: 0.02,
+    erosionUm: 0.02,
+    fabricationWeight: 0.25,
+  });
 
   const selected = devices.find((d) => d.id === selectedId) ?? null;
 
@@ -970,6 +1097,85 @@ export default function App() {
     } finally {
       setTopologySweepBusy(false);
     }
+  }
+
+  function patchInverse<K extends keyof InverseSettings>(name: K, value: InverseSettings[K]) {
+    setInverseSettings((prev) => ({ ...prev, [name]: value }));
+  }
+
+  async function runInverse() {
+    setInverseBusy(true);
+    try {
+      const ring = devices.find((d): d is RingDevice => d.type === "ring");
+      const config =
+        inverseSettings.config === "both"
+          ? "both"
+          : (ring?.config ?? inverseSettings.config);
+      const path = inverseSettings.loop === "ring" ? "/api/inverse/ring" : "/api/inverse";
+      const body: Record<string, unknown> = {
+        ...platform,
+        config,
+        steps: inverseSettings.steps,
+        step_size: inverseSettings.loop === "ring" ? 0.01 : 0.03,
+        fabrication_aware: inverseSettings.fabricationAware,
+        dilation_radius_um: inverseSettings.dilationUm,
+        erosion_radius_um: inverseSettings.erosionUm,
+        fabrication_weight: inverseSettings.fabricationWeight,
+      };
+      if (devices.length && inverseSettings.config !== "both") {
+        body.devices = devices;
+      }
+      if (circuit?.critical?.kappa != null) {
+        body.kappa_target = circuit.critical.kappa;
+      }
+      const res = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const detail = await res.json().catch(() => null);
+        const message =
+          detail && typeof detail.detail === "string"
+            ? detail.detail
+            : "Inverse design failed.";
+        setError(message);
+        return;
+      }
+      setInverseRun((await res.json()) as InverseResult);
+      setError("");
+    } catch {
+      setError("Could not reach the Python backend. Start it on port 8000.");
+    } finally {
+      setInverseBusy(false);
+    }
+  }
+
+  function applyInverseDesign() {
+    const designed = inverseRun?.graph?.devices;
+    if (!designed?.length) return;
+    setDevices((prev) => {
+      const next = prev.length ? prev.map((d) => ({ ...d })) : starterDevices();
+      const used = new Set<string>();
+      for (const spec of designed) {
+        const match = next.find((d) => d.type === spec.type && !used.has(d.id));
+        if (!match) continue;
+        used.add(match.id);
+        if (match.type === "coupler") {
+          if (spec.gap_nm != null) match.gap_nm = Math.round(spec.gap_nm * 10) / 10;
+          if (spec.length_um != null) match.length_um = Math.round(spec.length_um * 100) / 100;
+        } else if (match.type === "ring") {
+          if (spec.radius_um != null) match.radius_um = Math.round(spec.radius_um * 1e4) / 1e4;
+          if (spec.config === "all-pass" || spec.config === "add-drop") {
+            match.config = spec.config;
+          }
+        } else if (match.type === "waveguide" && spec.length_um != null) {
+          match.length_um = Math.round(spec.length_um * 100) / 100;
+        }
+      }
+      return arrange(next);
+    });
+    setView("top");
   }
 
   async function runFdtd() {
@@ -1777,6 +1983,16 @@ export default function App() {
                   />
                 </ResultFold>
               ) : null}
+              <ResultFold title="Inverse design" defaultOpen>
+                <InversePanel
+                  report={inverseRun}
+                  busy={inverseBusy}
+                  settings={inverseSettings}
+                  onSettings={patchInverse}
+                  onRun={runInverse}
+                  onApply={applyInverseDesign}
+                />
+              </ResultFold>
               <ResultFold title="Topology">
                 <TopologyPanel
                   report={topologyRun}
@@ -2386,6 +2602,308 @@ function Field({
         onChange={(e) => onChange(Number(e.target.value))}
       />
     </label>
+  );
+}
+
+const INVERSE_CORNERS: InverseCornerName[] = ["eroded", "nominal", "dilated"];
+
+function inverseHistory(report: InverseResult): number[] {
+  if (report.history?.length) return report.history;
+  const selected = report.candidates?.find((candidate) => candidate.selected);
+  return selected?.history ?? [];
+}
+
+function InverseCornerLayout({
+  name,
+  corner,
+}: {
+  name: InverseCornerName;
+  corner: InverseLayoutCorner;
+}) {
+  const widthUm = Math.max(corner.width_nm, 1) * 1e-3;
+  const radius = Math.max(corner.radius_um ?? 10, 0.2);
+  const innerUm = Math.max(0.04, corner.inner_radius_um ?? radius - 0.5 * widthUm);
+  const outerUm = innerUm + widthUm;
+  const gapUm = Math.max(corner.gap_nm ?? 0, 0) * 1e-3;
+  const vbW = 220;
+  const vbH = 148;
+  const pad = 14;
+  const outerPx = 46;
+  const widthPx = Math.max(6, (widthUm / outerUm) * outerPx * 2.4);
+  const innerPx = Math.max(8, outerPx - widthPx);
+  const gapPx = Math.max(5, (gapUm / outerUm) * outerPx * 3.2);
+  const cx = vbW / 2;
+  const cy = pad + outerPx;
+  const busY = cy + outerPx + gapPx;
+  const busW = vbW - 2 * pad;
+  const interact = Math.min(outerPx * 1.4, busW * 0.55);
+  return (
+    <figure className={`inverse-corner ${corner.invalid ? "fail" : ""}`}>
+      <svg viewBox={`0 0 ${vbW} ${vbH}`} aria-label={`${name} sensor layout`}>
+        <rect className="inverse-clad" x={0} y={0} width={vbW} height={vbH} rx={8} />
+        <circle className="inverse-si" cx={cx} cy={cy} r={outerPx} />
+        <circle className="inverse-hole" cx={cx} cy={cy} r={innerPx} />
+        <rect
+          className="inverse-couple"
+          x={cx - interact / 2}
+          y={cy + outerPx}
+          width={interact}
+          height={gapPx}
+        />
+        <rect className="inverse-si" x={cx - busW / 2} y={busY} width={busW} height={widthPx} rx={1} />
+        <text x={10} y={vbH - 10}>
+          {name}
+        </text>
+      </svg>
+      <figcaption>
+        w {fmt(corner.width_nm, 0)} nm · gap {fmt(corner.gap_nm, 0)} nm
+        {corner.invalid ? " · invalid" : ""}
+      </figcaption>
+    </figure>
+  );
+}
+
+function InversePanel({
+  report,
+  busy,
+  settings,
+  onSettings,
+  onRun,
+  onApply,
+}: {
+  report: InverseResult | null;
+  busy: boolean;
+  settings: InverseSettings;
+  onSettings: <K extends keyof InverseSettings>(name: K, value: InverseSettings[K]) => void;
+  onRun: () => void;
+  onApply: () => void;
+}) {
+  const history = report ? inverseHistory(report) : [];
+  const yieldReport = report?.yield ?? null;
+  const yieldPct = yieldReport ? 100 * yieldReport.yield_fraction : null;
+  return (
+    <>
+      <p className="muted">
+        Dual-level tuner on POST /api/inverse. Fabrication-aware runs score eroded,
+        nominal, and dilated copies, then add the foundry MFS penalty. Yield is the
+        fraction of sidewall-offset samples that stay valid and legal.
+      </p>
+      <div className="inverse-controls">
+        <label>
+          Loop
+          <select
+            value={settings.loop}
+            onChange={(e) => onSettings("loop", e.target.value as InverseLoop)}
+          >
+            <option value="ring">Ring radius + couplers</option>
+            <option value="coupler">Coupler gap + length</option>
+          </select>
+        </label>
+        <label>
+          Architecture
+          <select
+            value={settings.config}
+            onChange={(e) => onSettings("config", e.target.value as InverseConfig)}
+          >
+            <option value="all-pass">All-pass</option>
+            <option value="add-drop">Add-drop</option>
+            <option value="both">Both, keep the lower loss</option>
+          </select>
+        </label>
+        <Field
+          label="Steps"
+          value={settings.steps}
+          onChange={(v) => onSettings("steps", Math.max(1, Math.min(30, Math.round(v))))}
+          step="1"
+          min={1}
+          max={30}
+        />
+        <label className="switch">
+          <input
+            type="checkbox"
+            checked={settings.fabricationAware}
+            onChange={(e) => onSettings("fabricationAware", e.target.checked)}
+          />
+          <span className="switch-ui" />
+          Fabrication-aware
+        </label>
+        <Field
+          label="Dilation (μm)"
+          value={settings.dilationUm}
+          onChange={(v) => onSettings("dilationUm", Math.max(0, v))}
+          step="0.005"
+          min={0}
+        />
+        <Field
+          label="Erosion (μm)"
+          value={settings.erosionUm}
+          onChange={(v) => onSettings("erosionUm", Math.max(0, v))}
+          step="0.005"
+          min={0}
+        />
+        <Field
+          label="Fabrication weight"
+          value={settings.fabricationWeight}
+          onChange={(v) => onSettings("fabricationWeight", Math.max(0, v))}
+          step="0.05"
+          min={0}
+        />
+      </div>
+      <div className="spectrum-toolbar" style={{ justifyContent: "flex-start", gap: 8 }}>
+        <button type="button" onClick={onRun} disabled={busy}>
+          {busy ? "Running inverse…" : "Run inverse design"}
+        </button>
+        {report ? (
+          <button type="button" onClick={onApply} disabled={busy}>
+            Apply to chip
+          </button>
+        ) : null}
+      </div>
+      {report ? (
+        <>
+          <div className="metrics">
+            <Metric label="Selected" value={report.selected} />
+            <Metric
+              label="Loss"
+              value={`${fmt(report.initial_loss, 3)} → ${fmt(report.loss, 3)}`}
+            />
+            <Metric
+              label="Worst optical"
+              value={report.worst_case != null ? fmt(report.worst_case, 3) : "—"}
+            />
+            <Metric
+              label="MFS penalty"
+              value={report.fabrication != null ? fmt(report.fabrication, 3) : "—"}
+            />
+            <Metric
+              label="κ"
+              value={report.metrics.kappa != null ? fmt(report.metrics.kappa, 3) : "—"}
+            />
+            <Metric
+              label="Q"
+              value={report.metrics.q != null ? fmt(report.metrics.q, 0) : "—"}
+            />
+            <Metric
+              label="FOM"
+              value={report.metrics.fom != null ? fmt(report.metrics.fom, 1) : "—"}
+            />
+            <Metric
+              label="Yield"
+              value={yieldPct != null ? `${fmt(yieldPct, 0)}%` : "—"}
+            />
+          </div>
+          {report.layout ? (
+            <div className="plot-block">
+              <p className="bar-section">Fabricated layouts</p>
+              <div className="inverse-layouts">
+                {INVERSE_CORNERS.map((name) => {
+                  const corner = report.layout?.corners[name];
+                  return corner ? (
+                    <InverseCornerLayout key={name} name={name} corner={corner} />
+                  ) : null;
+                })}
+              </div>
+              <p className="muted">
+                Positive bias grows silicon: guides widen and the coupler gap closes.
+                The ring hole shrinks on the dilated copy and opens on the eroded copy.
+              </p>
+            </div>
+          ) : null}
+          {yieldReport ? (
+            <div className="plot-block">
+              <p className="bar-section">Design-rule yield</p>
+              <div className="yield-meter" aria-label="Estimated yield">
+                <div
+                  className={`yield-fill ${yieldReport.yield_fraction < 0.9 ? "low" : ""}`}
+                  style={{ width: `${Math.max(0, Math.min(100, 100 * yieldReport.yield_fraction))}%` }}
+                />
+              </div>
+              <div className="metrics">
+                <Metric
+                  label="Monte Carlo"
+                  value={`${yieldReport.n_pass} / ${yieldReport.n}`}
+                />
+                <Metric
+                  label="Corners"
+                  value={`${yieldReport.corner_pass} / ${yieldReport.corner_n}`}
+                />
+                <Metric label="Invalid samples" value={yieldReport.n_invalid} />
+                <Metric
+                  label="Offset σ"
+                  value={`${fmt(yieldReport.offset_scale_um * 1e3, 0)} nm`}
+                />
+              </div>
+              <ul className="yield-corners">
+                {yieldReport.corners.map((corner) => (
+                  <li key={corner.name} className={corner.passed ? "ok" : "fail"}>
+                    <strong>{corner.name}</strong>
+                    <span>
+                      {corner.passed ? "pass" : corner.invalid ? "invalid" : "fail"}
+                      {" · "}
+                      MFS {fmt(corner.fabrication, 3)}
+                      {" · "}
+                      gap {fmt(corner.gap_nm, 0)} nm
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              <p className="muted">
+                A sample passes when the biased copy is valid, guided, and the foundry
+                linewidth, spacing, enclosed-area, and curvature penalties are zero.
+                Offsets are normal with σ equal to the larger of the dilation and
+                erosion radii ({fmt(yieldReport.dilation_radius_um * 1e3, 0)} /{" "}
+                {fmt(yieldReport.erosion_radius_um * 1e3, 0)} nm).
+              </p>
+            </div>
+          ) : null}
+          {report.realizations ? (
+            <div className="metrics">
+              {INVERSE_CORNERS.map((name) => {
+                const row = report.realizations?.[name];
+                if (!row) return null;
+                return (
+                  <Metric
+                    key={name}
+                    label={`${name} FOM`}
+                    value={row.fom != null ? fmt(row.fom, 1) : row.invalid ? "invalid" : "—"}
+                  />
+                );
+              })}
+            </div>
+          ) : null}
+          {history.length > 1 ? (
+            <LinePlot
+              title="Inverse loss"
+              xLabel="Step"
+              yLabel="Loss"
+              x={history.map((_, i) => i)}
+              series={[{ name: "loss", y: history, kind: "through" }]}
+              yAuto
+              xDigits={0}
+              note={`Loss moved from ${fmt(report.initial_loss, 3)} to ${fmt(report.loss, 3)}. ${
+                report.fabrication_aware
+                  ? "Each step scores the worst optical corner plus the fabrication weight times the worst MFS penalty."
+                  : "This run scored the nominal sensor only."
+              }`}
+              noteLabel="Inverse"
+            />
+          ) : null}
+          {report.parameters.device.some((row) => !row.frozen) ? (
+            <div className="metrics">
+              {report.parameters.device
+                .filter((row) => !row.frozen)
+                .map((row) => (
+                  <Metric
+                    key={`${row.node_id}.${row.key}`}
+                    label={`${row.node_id} ${row.key}`}
+                    value={`${fmt(row.initial, 2)} → ${fmt(row.value, 2)}`}
+                  />
+                ))}
+            </div>
+          ) : null}
+        </>
+      ) : null}
+    </>
   );
 }
 

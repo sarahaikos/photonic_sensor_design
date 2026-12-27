@@ -1472,3 +1472,110 @@ label {
   border-radius: 2px;
   vertical-align: middle;
 }
+
+.inverse-controls {
+  display: grid;
+  gap: 10px;
+  margin: 10px 0 12px;
+}
+
+.inverse-layouts {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+.inverse-corner {
+  margin: 0;
+  padding: 0;
+}
+
+.inverse-corner svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--glass-line);
+  border-radius: var(--radius-sm);
+  background: var(--glass-strong);
+}
+
+.inverse-corner.fail svg {
+  border-color: var(--danger-line);
+}
+
+.inverse-corner figcaption {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.inverse-clad {
+  fill: #eef3f6;
+}
+
+.inverse-si {
+  fill: #2c2c2a;
+}
+
+.inverse-hole {
+  fill: #eef3f6;
+}
+
+.inverse-couple {
+  fill: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.inverse-corner text {
+  fill: var(--muted);
+  font-size: 11px;
+  font-family: var(--font);
+}
+
+.yield-meter {
+  height: 10px;
+  margin: 0 0 10px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--glass-line);
+  overflow: hidden;
+}
+
+.yield-fill {
+  height: 100%;
+  background: var(--accent);
+}
+
+.yield-fill.low {
+  background: #c2410c;
+}
+
+.yield-corners {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.yield-corners li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--glass-line);
+  background: var(--glass-soft);
+  font-size: 12px;
+}
+
+.yield-corners li.ok {
+  border-color: color-mix(in srgb, #0f766e 28%, var(--glass-line));
+}
+
+.yield-corners li.fail {
+  border-color: color-mix(in srgb, #c2410c 28%, var(--glass-line));
+}
+
+.yield-corners strong {
+  text-transform: capitalize;
+}
