@@ -8,6 +8,7 @@ from inverse.pipeline import (
     evaluate_realizations,
     forward,
     run_inverse,
+    run_ring_inverse,
     system_loss,
 )
 
@@ -23,6 +24,7 @@ __all__ = [
     "forward",
     "from_devices",
     "run_inverse",
+    "run_ring_inverse",
     "sensor_graph",
     "system_loss",
 ]

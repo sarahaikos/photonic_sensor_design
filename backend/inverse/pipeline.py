@@ -11,6 +11,11 @@ realizations. Optical loss is the worst of those three. Foundry MFS
 penalties — linewidth, spacing, enclosed area, and curvature — are
 evaluated on the same three copies, and the worst penalty is added.
 
+The ring inverse-design loop uses that same worst-case score. Ring
+radius is free, the sensing figure of merit S·Q/λ enters the optical
+loss, and a sidewall bias changes the guide width, the ring hole, and
+the coupler gap together.
+
 Gradients are forward differences. The compact models are ordinary Python,
 not an autograd tape. Grid-level adjoints stay in the topology and ceviche
 solvers.
@@ -26,11 +31,13 @@ from pathlib import Path
 import numpy as np
 
 from bias_sweep import dilation_erosion_scenarios
+from coupler import geometry_for_kappa
 from fabrication_penalty import DesignRules, fabrication_penalty
 from fdtd_soi import bend_loss_db_per_cm, coupler_kappa0, mode_fdtd
 from geometry_bias import CouplerSection, detect_invalid
 from inverse.graph import PhotonicGraph, sensor_graph
 from inverse.parameters import ParameterSet, bind, system_specs
+from monte_carlo import ProcessModel, Variation, estimated_yield, manufacturing_samples
 from ring import analyze_ring, kappa_for_critical
 from thermo import (
     CORNERS_K,
@@ -59,12 +66,17 @@ _SENSITIVITY_SCALE = 100.0  # nm/RIU
 _THERMAL_LAMBDA_SCALE = 1.0  # nm
 _THERMAL_KAPPA_SCALE = 0.05
 _LOD_SCALE = 1e-4
+_FOM_SCALE = 100.0  # 1/RIU, S divided by the linewidth λ/Q
 _INVALID_LOSS = 1.0e6
 # Foundry MFS and a typical lithography corner, in micrometers.
 _MFS_UM = 0.15
 _BIAS_UM = 0.02
 _MIN_RADIUS_UM = 1.0
 _FABRICATION_WEIGHT = 0.25
+_YIELD_SAMPLES = 24
+_YIELD_SEED = 0
+_FAB_PASS = 1e-12
+_CORNER_ORDER = ("eroded", "nominal", "dilated")
 
 
 @dataclass(frozen=True)
@@ -100,8 +112,10 @@ class SystemObjective:
     thermal_lambda_weight: float = 0.0
     thermal_kappa_weight: float = 0.0
     lod_weight: float = 0.0
+    fom_weight: float = 0.0
     kappa_weight: float = 1.0
     kappa_target: float | None = 0.1
+    match_critical: bool = False
 
 
 def default_design_rules() -> DesignRules:
@@ -142,13 +156,17 @@ def realize_sensor(graph: PhotonicGraph, stack: Stack, offset_um: float) -> tupl
     width_nm = float(stack.width_nm) + shift_nm
     realized = graph.copy()
     invalid = width_nm <= 0.0
+    width_um = max(width_nm, 1e-6) * 1e-3
     for node in realized.nodes.values():
-        if node.kind != "coupler":
-            continue
-        gap_nm = float(node.params["gap_nm"]) - shift_nm
-        node.params["gap_nm"] = gap_nm
-        if gap_nm <= 0.0:
-            invalid = True
+        if node.kind == "coupler":
+            gap_nm = float(node.params["gap_nm"]) - shift_nm
+            node.params["gap_nm"] = gap_nm
+            if gap_nm <= 0.0:
+                invalid = True
+        elif node.kind == "ring":
+            inner_um = float(node.params["radius_um"]) - 0.5 * width_um
+            if inner_um <= 0.0:
+                invalid = True
     biased_stack = replace(stack, width_nm=max(width_nm, 1e-6))
     return realized, biased_stack, invalid
 
@@ -228,6 +246,9 @@ def evaluate_realizations(
             if not np.isfinite(optical):
                 optical = _INVALID_LOSS
             fabrication = sensor_fabrication(realized, biased_stack, rules)
+        ring_nodes = [node for node in realized.nodes.values() if node.kind == "ring"]
+        radius_um = None if not ring_nodes else float(ring_nodes[0].params["radius_um"])
+        inner_um = None if radius_um is None else radius_um - 0.5 * float(biased_stack.width_nm) * 1e-3
         rows[name] = {
             "optical": float(optical),
             "fabrication": float(fabrication),
@@ -237,6 +258,8 @@ def evaluate_realizations(
             "gap_nm": None
             if realized.bus_coupler_id() is None
             else float(realized.nodes[realized.bus_coupler_id()].params["gap_nm"]),
+            "radius_um": radius_um,
+            "inner_radius_um": inner_um,
         }
         optical_losses.append(float(optical))
         fab_values.append(float(fabrication))
@@ -249,6 +272,146 @@ def evaluate_realizations(
         "fabrication": float(worst_fab),
         "realizations": rows,
         "nominal": rows.get("nominal", {}).get("metrics", {}),
+    }
+
+
+def _corner_passed(row: dict) -> bool:
+    """A corner passes when the copy is valid, guided, and meets the foundry MFS."""
+    if row.get("invalid"):
+        return False
+    fabrication = row.get("fabrication")
+    if fabrication is None or not np.isfinite(fabrication) or float(fabrication) > _FAB_PASS:
+        return False
+    metrics = row.get("metrics") or {}
+    return not metrics.get("error")
+
+
+def sensor_layout(
+    graph: PhotonicGraph,
+    stack: Stack,
+    joint: dict | None = None,
+) -> dict:
+    """Drawn sensor: nominal stack plus eroded / nominal / dilated copies."""
+    coupler_id = graph.bus_coupler_id()
+    coupler = None if coupler_id is None else graph.nodes[coupler_id]
+    rings = [node for node in graph.nodes.values() if node.kind == "ring"]
+    ring = rings[0] if rings else None
+    length_um = None if coupler is None else float(coupler.params["length_um"])
+    corners: dict[str, dict] = {}
+    if joint is not None:
+        for name in _CORNER_ORDER:
+            row = joint["realizations"].get(name)
+            if row is None:
+                continue
+            corners[name] = {
+                "width_nm": float(row["width_nm"]),
+                "gap_nm": None if row["gap_nm"] is None else float(row["gap_nm"]),
+                "radius_um": None if row.get("radius_um") is None else float(row["radius_um"]),
+                "inner_radius_um": None
+                if row.get("inner_radius_um") is None
+                else float(row["inner_radius_um"]),
+                "length_um": length_um,
+                "invalid": bool(row["invalid"]),
+            }
+    if "nominal" not in corners:
+        width_nm = float(stack.width_nm)
+        radius_um = None if ring is None else float(ring.params["radius_um"])
+        corners["nominal"] = {
+            "width_nm": width_nm,
+            "gap_nm": None if coupler is None else float(coupler.params["gap_nm"]),
+            "radius_um": radius_um,
+            "inner_radius_um": None if radius_um is None else radius_um - 0.5 * width_nm * 1e-3,
+            "length_um": length_um,
+            "invalid": False,
+        }
+    return {
+        "config": None if ring is None else str(ring.params.get("config", "all-pass")),
+        "width_nm": float(stack.width_nm),
+        "height_nm": float(stack.height_nm),
+        "wavelength_nm": float(stack.wavelength_nm),
+        "corners": corners,
+    }
+
+
+def estimate_sensor_yield(
+    graph: PhotonicGraph,
+    stack: Stack,
+    *,
+    rules: DesignRules | None = None,
+    dilation_radius: float = _BIAS_UM,
+    erosion_radius: float = _BIAS_UM,
+    samples: int = _YIELD_SAMPLES,
+    seed: int = _YIELD_SEED,
+    joint: dict | None = None,
+) -> dict:
+    """Design-rule yield of the finished sensor under sidewall bias.
+
+    The three lithography corners are scored first. Monte Carlo then draws
+    normal sidewall offsets with a scale equal to the larger bias radius.
+    A sample passes when the copy is valid, guided, and the MFS penalty is zero.
+    Invalid layouts count as failures.
+    """
+    rules = default_design_rules() if rules is None else rules
+    if joint is None:
+        joint = evaluate_realizations(
+            graph,
+            stack,
+            SystemObjective(),
+            rules=rules,
+            dilation_radius=dilation_radius,
+            erosion_radius=erosion_radius,
+        )
+    corners = []
+    for name in _CORNER_ORDER:
+        row = joint["realizations"][name]
+        corners.append(
+            {
+                "name": name,
+                "passed": _corner_passed(row),
+                "invalid": bool(row["invalid"]),
+                "fabrication": float(row["fabrication"]),
+                "width_nm": float(row["width_nm"]),
+                "gap_nm": None if row["gap_nm"] is None else float(row["gap_nm"]),
+                "radius_um": None if row.get("radius_um") is None else float(row["radius_um"]),
+                "inner_radius_um": None
+                if row.get("inner_radius_um") is None
+                else float(row["inner_radius_um"]),
+            }
+        )
+    corner_pass = sum(1 for corner in corners if corner["passed"])
+    scale = max(float(dilation_radius), float(erosion_radius), 0.0)
+    if scale <= 0.0:
+        scale = _BIAS_UM
+    count = max(1, int(samples))
+    model = ProcessModel(
+        variations=(Variation("offset", "normal", loc=0.0, scale=scale),),
+        seed=int(seed),
+    )
+    draws = manufacturing_samples(model, count)
+    flags = np.zeros(count, dtype=bool)
+    n_invalid = 0
+    for index, offset in enumerate(draws[:, 0]):
+        realized, biased_stack, invalid = realize_sensor(graph, stack, float(offset))
+        if invalid:
+            n_invalid += 1
+            continue
+        metrics = forward(realized, biased_stack)
+        if metrics.get("error"):
+            continue
+        fabrication = sensor_fabrication(realized, biased_stack, rules)
+        flags[index] = bool(np.isfinite(fabrication) and float(fabrication) <= _FAB_PASS)
+    n_pass = int(np.count_nonzero(flags))
+    return {
+        "yield_fraction": estimated_yield(flags),
+        "n": count,
+        "n_pass": n_pass,
+        "n_invalid": n_invalid,
+        "corner_pass": int(corner_pass),
+        "corner_n": len(corners),
+        "corners": corners,
+        "offset_scale_um": float(scale),
+        "dilation_radius_um": float(dilation_radius),
+        "erosion_radius_um": float(erosion_radius),
     }
 
 
@@ -296,6 +459,7 @@ def forward(graph: PhotonicGraph, stack: Stack) -> dict:
         "sensitivity_nm_per_riu": None,
         "extinction_db": None,
         "lod_riu": None,
+        "fom": None,
         "resonance_nm": None,
         "coupling_regime": None,
         "round_trip_amplitude": None,
@@ -336,6 +500,11 @@ def forward(graph: PhotonicGraph, stack: Stack) -> dict:
             "sensitivity_nm_per_riu": float(ring_result["sensitivity_nm_per_riu"]),
             "extinction_db": float(ring_result["extinction_db"]),
             "lod_riu": None if ring_result["lod_riu"] is None else float(ring_result["lod_riu"]),
+            "fom": _fom(
+                float(ring_result["sensitivity_nm_per_riu"]),
+                float(ring_result["resonance_nm"]),
+                float(ring_result["q"]),
+            ),
             "resonance_nm": float(ring_result["resonance_nm"]),
             "coupling_regime": ring_result["coupling_regime"],
             "round_trip_amplitude": float(ring_result["round_trip_amplitude"]),
@@ -364,9 +533,12 @@ def system_loss(metrics: dict, objective: SystemObjective) -> float:
     if metrics.get("error"):
         return 1.0e6
     loss = 0.0
-    if objective.kappa_weight and objective.kappa_target is not None and metrics.get("kappa") is not None:
-        scale = max(float(objective.kappa_target), 1e-3)
-        mismatch = (float(metrics["kappa"]) - float(objective.kappa_target)) / scale
+    kappa_target = objective.kappa_target
+    if objective.match_critical and metrics.get("kappa_critical") is not None:
+        kappa_target = float(metrics["kappa_critical"])
+    if objective.kappa_weight and kappa_target is not None and metrics.get("kappa") is not None:
+        scale = max(float(kappa_target), 1e-3)
+        mismatch = (float(metrics["kappa"]) - float(kappa_target)) / scale
         loss += float(objective.kappa_weight) * mismatch * mismatch
     if objective.q_weight and objective.q_target and metrics.get("q"):
         mismatch = (float(metrics["q"]) - float(objective.q_target)) / float(objective.q_target)
@@ -388,7 +560,16 @@ def system_loss(metrics: dict, objective: SystemObjective) -> float:
         )
     if objective.lod_weight and metrics.get("lod_riu"):
         loss += float(objective.lod_weight) * float(metrics["lod_riu"]) / _LOD_SCALE
+    if objective.fom_weight and metrics.get("fom"):
+        loss -= float(objective.fom_weight) * (float(metrics["fom"]) / _FOM_SCALE)
     return float(loss)
+
+
+def _fom(sensitivity: float, wavelength_nm: float, q: float | None) -> float | None:
+    """S divided by the linewidth λ/Q. Same figure as the sensing benchmark."""
+    if q is None or not np.isfinite(q) or q <= 0.0 or wavelength_nm <= 0.0:
+        return None
+    return float(sensitivity) * float(q) / float(wavelength_nm)
 
 
 def inner_tune(
@@ -425,6 +606,8 @@ def inner_tune(
         fabrication_weight=fabrication_weight,
     )
     initial_loss, _initial_metrics = _loss_at(start, bound, initial, stack, objective, **score)
+    best_coords = np.array(initial, dtype=float, copy=True)
+    best_loss = float(initial_loss)
 
     if initial.size == 0:
         tuned = start
@@ -432,8 +615,12 @@ def inner_tune(
         final = initial
     else:
         def objective_and_grad(coords: np.ndarray):
+            nonlocal best_coords, best_loss
             coords = np.asarray(coords, dtype=float)
             value = _loss_at(start, bound, coords, stack, objective, **score)[0]
+            if np.isfinite(value) and float(value) < best_loss:
+                best_loss = float(value)
+                best_coords = np.array(coords, dtype=float, copy=True)
             grad = np.zeros_like(coords)
             for index in range(coords.size):
                 hi = min(1.0, float(coords[index]) + _FD_EPS)
@@ -466,10 +653,13 @@ def inner_tune(
             bounds=(0.0, 1.0),
             direction="min",
         )
-        tuned = bound.apply(start, final)
         final_loss, _metrics = _loss_at(start, bound, final, stack, objective, **score)
+        if np.isfinite(final_loss) and float(final_loss) < best_loss:
+            best_loss = float(final_loss)
+            best_coords = np.array(final, dtype=float, copy=True)
+        tuned = bound.apply(start, best_coords)
         history = [float(item) for item in history]
-        history.append(float(final_loss))
+        history.append(float(best_loss))
 
     tuned_bound = bound.sync(tuned)
     loss, metrics, joint = _loss_at(start, bound, tuned_bound.pack(), stack, objective, report=True, **score)
@@ -483,20 +673,52 @@ def inner_tune(
         "steps": int(steps) if initial.size else 0,
         "fabrication_aware": bool(fabrication_aware),
     }
-    if joint is not None:
-        result["worst_case"] = joint["worst_case"]
-        result["fabrication"] = joint["fabrication"]
-        result["realizations"] = {
-            name: {
-                "optical": row["optical"],
-                "fabrication": row["fabrication"],
-                "invalid": row["invalid"],
-                "gap_nm": row["gap_nm"],
-                "width_nm": row["width_nm"],
-                "kappa": None if row["metrics"].get("kappa") is None else float(row["metrics"]["kappa"]),
-            }
-            for name, row in joint["realizations"].items()
+    report_joint = joint
+    if report_joint is None:
+        report_joint = evaluate_realizations(
+            tuned,
+            stack,
+            objective,
+            rules=rules,
+            dilation_radius=dilation_radius,
+            erosion_radius=erosion_radius,
+            fabrication_weight=fabrication_weight,
+        )
+    result["worst_case"] = report_joint["worst_case"]
+    result["fabrication"] = report_joint["fabrication"]
+    result["realizations"] = {
+        name: {
+            "optical": row["optical"],
+            "fabrication": row["fabrication"],
+            "invalid": row["invalid"],
+            "gap_nm": row["gap_nm"],
+            "width_nm": row["width_nm"],
+            "kappa": None if row["metrics"].get("kappa") is None else float(row["metrics"]["kappa"]),
         }
+        for name, row in report_joint["realizations"].items()
+    }
+    for name, row in result["realizations"].items():
+        src = report_joint["realizations"][name]
+        metrics_row = src["metrics"]
+        row["radius_um"] = src.get("radius_um")
+        row["inner_radius_um"] = src.get("inner_radius_um")
+        row["q"] = None if metrics_row.get("q") is None else float(metrics_row["q"])
+        row["sensitivity_nm_per_riu"] = (
+            None
+            if metrics_row.get("sensitivity_nm_per_riu") is None
+            else float(metrics_row["sensitivity_nm_per_riu"])
+        )
+        row["fom"] = None if metrics_row.get("fom") is None else float(metrics_row["fom"])
+        row["passed"] = _corner_passed(src)
+    result["layout"] = sensor_layout(tuned, stack, report_joint)
+    result["yield"] = estimate_sensor_yield(
+        tuned,
+        stack,
+        rules=rules,
+        dilation_radius=dilation_radius,
+        erosion_radius=erosion_radius,
+        joint=report_joint,
+    )
     return result
 
 
@@ -568,7 +790,141 @@ def run_inverse(
         "worst_case": winner.get("worst_case"),
         "fabrication": winner.get("fabrication"),
         "realizations": winner.get("realizations"),
+        "layout": winner.get("layout"),
+        "yield": winner.get("yield"),
+        "history": winner.get("history"),
     }
+
+
+def ring_design_parameters(graph: PhotonicGraph) -> set[tuple[str, str]]:
+    """Radius of every ring, plus the gap and length of every coupler."""
+    free: set[tuple[str, str]] = set()
+    for node in graph.nodes.values():
+        if node.kind == "ring":
+            free.add((node.id, "radius_um"))
+        elif node.kind == "coupler":
+            free.add((node.id, "gap_nm"))
+            free.add((node.id, "length_um"))
+    return free
+
+
+def ring_objective(graph: PhotonicGraph, stack: Stack, objective: SystemObjective | None = None) -> SystemObjective:
+    """Sensing objective for the ring loop: critical κ plus the figure of merit."""
+    if objective is not None:
+        return objective
+    metrics = forward(graph, stack)
+    target = metrics.get("kappa_critical")
+    if target is None or not np.isfinite(target) or target <= 0.0:
+        target = 0.1
+    # FOM grows quickly if the ring is under-coupled, so the κ match and the
+    # extinction floor have to stay expensive enough that the loop keeps a
+    # usable resonance. Critical κ is taken from the current ring, not frozen
+    # at the start radius.
+    return SystemObjective(
+        kappa_weight=2000.0,
+        kappa_target=float(target),
+        match_critical=True,
+        fom_weight=1.0,
+        extinction_weight=50.0,
+        extinction_target_db=10.0,
+    )
+
+
+def seed_critical_couplers(graph: PhotonicGraph, stack: Stack) -> PhotonicGraph:
+    """Place each free coupler on the current ring's critical κ.
+
+    Gap is preferred when that κ is reachable at the present length.
+    Otherwise the interaction length is set. Locked coupler parameters stay.
+    """
+    metrics = forward(graph, stack)
+    target = metrics.get("kappa_critical")
+    seeded = graph.copy()
+    if target is None or not np.isfinite(target) or target <= 0.0:
+        return seeded
+    for node in seeded.nodes.values():
+        if node.kind != "coupler":
+            continue
+        geo = geometry_for_kappa(
+            float(target),
+            float(node.params["gap_nm"]),
+            float(node.params["length_um"]),
+            stack.width_nm,
+            stack.height_nm,
+            stack.wavelength_nm,
+            stack.polarization,
+        )
+        gap_locked = (node.id, "gap_nm") in seeded.locks
+        length_locked = (node.id, "length_um") in seeded.locks
+        if not gap_locked and geo.get("gap_nm") is not None:
+            node.params["gap_nm"] = float(geo["gap_nm"])
+        elif not length_locked:
+            node.params["length_um"] = float(geo["length_um"])
+    return seeded
+
+
+def run_ring_inverse(
+    stack: Stack | None = None,
+    config: str = "all-pass",
+    *,
+    graphs: list[PhotonicGraph] | None = None,
+    objective: SystemObjective | None = None,
+    steps: int = 12,
+    step_size: float = 0.01,
+    free: set[tuple[str, str]] | None = None,
+    freeze: set[tuple[str, str]] | None = None,
+    fabrication_aware: bool = True,
+    rules: DesignRules | None = None,
+    dilation_radius: float = _BIAS_UM,
+    erosion_radius: float = _BIAS_UM,
+    fabrication_weight: float = _FABRICATION_WEIGHT,
+) -> dict:
+    """Inverse-design the ring radius and couplers against fabricated corners.
+
+    Each trial scores eroded, nominal, and dilated copies. Optical loss is
+    the worst figure of merit and critical-coupling error of those copies.
+    Foundry MFS penalties on the same copies are added with
+    ``fabrication_weight``.
+    """
+    stack = stack or Stack()
+    if graphs is None:
+        if config == "both":
+            graphs = [sensor_graph("all-pass"), sensor_graph("add-drop")]
+        elif config in ("all-pass", "add-drop"):
+            graphs = [sensor_graph(config)]
+        else:
+            raise ValueError("config must be 'all-pass', 'add-drop', or 'both'")
+    graphs = [seed_critical_couplers(graph, stack) for graph in graphs]
+    probe = graphs[0]
+    objective = ring_objective(probe, stack, objective)
+    if free is None:
+        free = set()
+        for graph in graphs:
+            free |= ring_design_parameters(graph)
+    result = run_inverse(
+        stack,
+        config=config,
+        graphs=graphs,
+        objective=objective,
+        steps=steps,
+        step_size=step_size,
+        free=free,
+        freeze=freeze,
+        fabrication_aware=fabrication_aware,
+        rules=rules,
+        dilation_radius=dilation_radius,
+        erosion_radius=erosion_radius,
+        fabrication_weight=fabrication_weight,
+    )
+    result["loop"] = "ring"
+    result["objective"] = {
+        "kappa_weight": float(objective.kappa_weight),
+        "kappa_target": None if objective.kappa_target is None else float(objective.kappa_target),
+        "match_critical": bool(objective.match_critical),
+        "fom_weight": float(objective.fom_weight),
+        "extinction_weight": float(objective.extinction_weight),
+        "extinction_target_db": float(objective.extinction_target_db),
+    }
+    return result
 
 
 def _loss_at(

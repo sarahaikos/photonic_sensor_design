@@ -201,6 +201,7 @@ def system_specs(objective: object) -> list[ParameterSpec]:
         "thermal_lambda_weight",
         "thermal_kappa_weight",
         "lod_weight",
+        "fom_weight",
         "kappa_weight",
     )
     targets = (

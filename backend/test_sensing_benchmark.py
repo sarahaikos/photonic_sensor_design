@@ -32,11 +32,13 @@ class SensingBenchmarkTest(unittest.TestCase):
         self.assertFalse(detect_invalid(eroded, reference=field).invalid)
         self.assertFalse(detect_invalid(dilated, reference=field).invalid)
         self.assertTrue(np.array_equal(field.rho, ring_density().rho))
+        ten_nm = perturb_ring(field, 0.010)
+        self.assertFalse(np.array_equal(ten_nm.rho, field.rho))
 
     def test_nominal_sensitivity_is_positive_and_the_solvers_agree(self):
         field = ring_density()
         omega = 2.0 * math.pi * C0 / (WAVELENGTH_NM * 1e-9)
-        metrics = sensing_metrics(field.rho, omega_target=omega, fdtd_steps=800, fdtd_skip=200)
+        metrics = sensing_metrics(field.rho, omega_target=omega, fdtd_steps=2000, fdtd_skip=500)
         self.assertGreater(metrics["sensitivity_fdfd_nm_per_riu"], 20.0)
         self.assertGreater(metrics["sensitivity_fdtd_nm_per_riu"], 20.0)
         self.assertGreater(metrics["wavelength_hot_fdfd_nm"], metrics["wavelength_fdfd_nm"])
@@ -50,7 +52,7 @@ class SensingBenchmarkTest(unittest.TestCase):
         field = ring_density()
         omega = 2.0 * math.pi * C0 / (WAVELENGTH_NM * 1e-9)
         nominal = evaluate_offset(
-            field, 0.0, label="nominal", omega_target=omega, mode=None, fdtd_steps=800, fdtd_skip=200
+            field, 0.0, label="nominal", omega_target=omega, mode=None, fdtd_steps=2000, fdtd_skip=500
         )
         eroded = evaluate_offset(
             field,
@@ -58,8 +60,8 @@ class SensingBenchmarkTest(unittest.TestCase):
             label="eroded",
             omega_target=nominal["omega"],
             mode=nominal["ez"],
-            fdtd_steps=800,
-            fdtd_skip=200,
+            fdtd_steps=2000,
+            fdtd_skip=500,
         )
         dilated = evaluate_offset(
             field,
@@ -67,8 +69,8 @@ class SensingBenchmarkTest(unittest.TestCase):
             label="dilated",
             omega_target=nominal["omega"],
             mode=nominal["ez"],
-            fdtd_steps=800,
-            fdtd_skip=200,
+            fdtd_steps=2000,
+            fdtd_skip=500,
         )
         for row in (nominal, eroded, dilated):
             self.assertFalse(row["invalid"])
@@ -76,6 +78,8 @@ class SensingBenchmarkTest(unittest.TestCase):
             self.assertTrue(np.isfinite(row["fom_fdfd"]))
             self.assertGreater(row["sensitivity_fdfd_nm_per_riu"], 0.0)
             self.assertLess(row["rel_sensitivity"], 0.08)
+        self.assertGreater(eroded["overlap"], 0.9)
+        self.assertGreater(dilated["overlap"], 0.9)
         spread = stability([nominal, eroded, dilated], nominal, "sensitivity_fdfd_nm_per_riu")
         self.assertEqual(spread["n"], 3)
         self.assertGreaterEqual(spread["max"], spread["min"])
