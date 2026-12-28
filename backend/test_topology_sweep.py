@@ -27,6 +27,15 @@ class TopologySweepTest(unittest.TestCase):
         self.assertIn(0.7, etas)
         self.assertGreater(curve["spread"], 0.0)
         self.assertGreaterEqual(curve["worst_abs_dkappa"], 0.0)
+        self.assertTrue(result["fabrication_aware"])
+        self.assertEqual(
+            {corner["name"] for corner in result["process_corners"]},
+            {"eroded", "nominal", "dilated"},
+        )
+        last = result["history"][-1]
+        self.assertGreaterEqual(last["objective"], last["worst_case"])
+        self.assertGreaterEqual(last["fabrication"], 0.0)
+        self.assertGreaterEqual(result["objective"], result["worst_case"])
 
     def test_sweep_compares_robust_and_intermediate(self):
         result = run_robustness_sweep(

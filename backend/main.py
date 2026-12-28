@@ -124,6 +124,10 @@ class TopologyInput(CircuitInput):
     steps: int = Field(default=8, ge=0, le=20)
     kappa_target: float | None = Field(default=None, ge=0, le=1)
     thermo_optic: bool = False
+    fabrication_aware: bool = True
+    dilation_radius_um: float = Field(default=0.02, ge=0)
+    erosion_radius_um: float = Field(default=0.02, ge=0)
+    fabrication_weight: float = Field(default=1.0, ge=0)
 
 
 @app.post("/api/topology")
@@ -143,6 +147,10 @@ def topology(payload: TopologyInput):
         steps=payload.steps,
         kappa_target=payload.kappa_target,
         thermo_optic=payload.thermo_optic,
+        fabrication_aware=payload.fabrication_aware,
+        dilation_radius_um=payload.dilation_radius_um,
+        erosion_radius_um=payload.erosion_radius_um,
+        fabrication_weight=payload.fabrication_weight,
     )
     if result.get("error"):
         raise HTTPException(status_code=400, detail=result["error"])

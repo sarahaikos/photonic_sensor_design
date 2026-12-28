@@ -337,6 +337,16 @@ type TopologyResult = {
     brush_gap?: number;
     brush_notch?: number;
     brush_weight?: number;
+    worst_case?: number;
+    fabrication?: number;
+    fabrication_weight?: number;
+    process_corners?: {
+      name: string;
+      optical: number;
+      fabrication: number;
+      invalid: boolean;
+      offset_um: number;
+    }[];
   }[];
   robust?: {
     dilated?: { t_through: number; t_drop: number };
@@ -355,6 +365,17 @@ type TopologyResult = {
   field_ez?: FieldMap;
   eta_curve?: EtaCurve | null;
   thermo_optic?: boolean;
+  fabrication_aware?: boolean;
+  objective?: number | null;
+  worst_case?: number | null;
+  mfs_penalty?: number | null;
+  process_corners?: {
+    name: string;
+    optical: number;
+    fabrication: number;
+    invalid: boolean;
+    offset_um: number;
+  }[] | null;
   thermal?: {
     source: string;
     power_mw: number;
@@ -2933,9 +2954,11 @@ function topologyObjectiveNote(report: TopologyResult): string {
       : "";
   const shift =
     last.shift_nm != null ? ` Last ring shift is ${fmt(last.shift_nm, 3)} nm.` : "";
-  const scored = report.thermo_optic
-    ? "the sum of (T_drop − κ)² over dilated, intermediate, and eroded, each at heater off and on, plus (κ_hot − κ_off)² and the ring (Δλ)² on every blueprint"
-    : "the sum of (T_drop − κ)² over dilated, intermediate, and eroded";
+  const scored = report.fabrication_aware
+    ? "the worst optical process corner plus the foundry MFS penalty of the eroded, nominal, and dilated copies"
+    : report.thermo_optic
+      ? "the sum of (T_drop − κ)² over dilated, intermediate, and eroded, each at heater off and on, plus (κ_hot − κ_off)² and the ring (Δλ)² on every blueprint"
+      : "the sum of (T_drop − κ)² over dilated, intermediate, and eroded";
   const both = report.thermo_optic
     ? " Heat is the chip-scale solve, sampled onto the coupler. The ring shift uses that same temperature, and both enter the heat adjoint."
     : " Every step differentiates dilated, intermediate, and eroded.";
@@ -3049,6 +3072,8 @@ function TopologyPanel({
         (η = {fmt(etas.dilated, 2)} / {fmt(etas.intermediate, 2)} / {fmt(etas.eroded, 2)};
         Piggott / Wang), including litho/etch bias, then adds circular and notched-square
         brush penalties so a sidewall transition cannot keep a sub-resolution notch.
+        Fabrication-aware runs also score eroded, nominal, and dilated sidewall copies
+        and add the foundry MFS penalty of those copies to the objective.
         Writes GDS. Same 2.5D strip as FDTD — not a 3D ring solve.
       </p>
       <div className="spectrum-toolbar" style={{ justifyContent: "flex-start", gap: 8 }}>
@@ -3096,11 +3121,32 @@ function TopologyPanel({
               <Metric label="Notched square" value={fmt(report.brushes.notch, 3)} />
             ) : null}
             <Metric label="Polygons" value={report.polygon_count} />
+            {report.worst_case != null ? (
+              <Metric label="Worst optical" value={fmt(report.worst_case, 3)} />
+            ) : null}
+            {report.mfs_penalty != null ? (
+              <Metric label="MFS penalty" value={fmt(report.mfs_penalty, 3)} />
+            ) : null}
           </div>
           <p className="muted">
             {report.filter}. {report.projection}. {report.vectorizer}.{" "}
             {report.fabrication}.
           </p>
+          {report.process_corners && report.process_corners.length > 0 ? (
+            <div className="metrics">
+              {report.process_corners.map((corner) => (
+                <Metric
+                  key={corner.name}
+                  label={`${corner.name} corner`}
+                  value={
+                    corner.invalid
+                      ? "invalid"
+                      : `opt ${fmt(corner.optical, 3)} · MFS ${fmt(corner.fabrication, 3)}`
+                  }
+                />
+              ))}
+            </div>
+          ) : null}
           {report.thermo_optic && report.thermal ? (
             <>
               <div className="metrics">
@@ -3161,9 +3207,11 @@ function TopologyPanel({
                 title="TO objective"
                 xLabel="Step"
                 yLabel={
-                  report.thermo_optic
-                    ? "Σ (T−κ)² + drift + (Δλ)² + brush"
-                    : "Σ (T_drop − target)² + brush"
+                  report.fabrication_aware
+                    ? "worst optical + MFS penalty"
+                    : report.thermo_optic
+                      ? "Σ (T−κ)² + drift + (Δλ)² + brush"
+                      : "Σ (T_drop − target)² + brush"
                 }
                 x={report.history.map((h) => h.step)}
                 series={[

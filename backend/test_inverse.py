@@ -207,6 +207,10 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(set(joint["realizations"]), {"eroded", "nominal", "dilated"})
         self.assertGreaterEqual(joint["worst_case"], joint["realizations"]["nominal"]["optical"])
         self.assertGreaterEqual(joint["objective"], joint["worst_case"])
+        self.assertAlmostEqual(
+            joint["objective"],
+            joint["worst_case"] + 0.25 * joint["fabrication"],
+        )
 
     def test_a_gap_below_the_foundry_spacing_raises_the_mfs_penalty(self):
         graph = sensor_graph("all-pass")
