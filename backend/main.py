@@ -55,7 +55,7 @@ class CouplerInput(BaseModel):
 
 class DetectorInput(BaseModel):
     wavelength_nm: float = Field(gt=0)
-    optical_power_uw: float = Field(gt=0)
+    optical_power_uw: float = Field(ge=0)
     responsivity_a_per_w: float = Field(gt=0)
     dark_current_na: float = Field(ge=0)
     bandwidth_mhz: float = Field(gt=0)

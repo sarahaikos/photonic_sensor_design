@@ -1972,7 +1972,16 @@ export default function App() {
                       <Metric label="Port" value={d.port} />
                       <Metric label="P_opt" value={`${fmt(d.optical_power_uw, 3)} μW`} />
                       <Metric label="Photocurrent" value={`${fmt(d.photocurrent_ua, 3)} μA`} />
+                      <Metric label="Noise" value={`${fmt(d.noise_current_na, 3)} nA`} />
                       <Metric label="SNR" value={`${fmt(d.snr_db, 1)} dB`} />
+                      <Metric
+                        label="NEP"
+                        value={
+                          d.nep_pw_per_sqrt_hz == null
+                            ? "—"
+                            : `${fmt(d.nep_pw_per_sqrt_hz, 3)} pW/√Hz`
+                        }
+                      />
                     </div>
                   ))}
                 </ResultFold>
