@@ -267,35 +267,66 @@ def sensor_graph(config: str = "all-pass", *, heater: bool = False) -> PhotonicG
     return graph
 
 
-def from_devices(devices: list[dict], name: str = "placement") -> PhotonicGraph:
+def from_devices(
+    devices: list[dict],
+    name: str = "placement",
+    *,
+    config: str | None = None,
+) -> PhotonicGraph:
     """Canonical sensor DAG for a flat placement list.
 
     The first coupler drives the ring. A second coupler is the drop coupler when
-    the ring is add-drop. The first waveguide is the bus; further waveguides are
-    the drop bus in an add-drop circuit and extra bus sections otherwise.
+    the architecture is add-drop. The first waveguide is the bus; further
+    waveguides are the drop bus in an add-drop circuit and extra bus sections
+    otherwise. ``config`` overrides the placed ring so the tuner can score
+    all-pass or add-drop on the same geometry. Missing drop parts are filled
+    from the through path.
     """
     rings = [device for device in devices if device.get("type") == "ring"]
     if len(rings) != 1:
         raise GraphError("sensor DAG expects exactly one ring")
-    config = rings[0].get("config", "all-pass")
-    if config not in ("all-pass", "add-drop"):
+    placed = rings[0].get("config", "all-pass")
+    if placed not in ("all-pass", "add-drop"):
         raise GraphError("ring config must be 'all-pass' or 'add-drop'")
+    if config is None:
+        config = placed
+    elif config not in ("all-pass", "add-drop"):
+        raise GraphError("config must be 'all-pass' or 'add-drop'")
 
+    ring_params = _params(rings[0])
+    ring_params["config"] = config
     graph = PhotonicGraph(name)
     graph.add("src", "source")
-    graph.add("ring", "ring", _params(rings[0]))
+    graph.add("ring", "ring", ring_params)
 
     waveguides = [device for device in devices if device.get("type") == "waveguide"]
     couplers = [device for device in devices if device.get("type") == "coupler"]
     detectors = [device for device in devices if device.get("type") == "detector"]
     heaters = [device for device in devices if device.get("type") == "heater"]
 
-    if config == "add-drop" and len(waveguides) >= 2:
+    if config == "add-drop":
         bus_wgs = waveguides[:1]
-        drop_wgs = waveguides[1:]
+        drop_wgs = list(waveguides[1:])
+        if not drop_wgs:
+            seed = waveguides[0] if waveguides else {}
+            drop_wgs = [{"type": "waveguide", "length_um": float(seed.get("length_um", 100.0))}]
+        drop_coupler = couplers[1] if len(couplers) >= 2 else None
+        if drop_coupler is None:
+            seed = couplers[0] if couplers else {}
+            drop_coupler = {
+                "type": "coupler",
+                "gap_nm": float(seed.get("gap_nm", 200.0)),
+                "length_um": float(seed.get("length_um", 12.0)),
+            }
+        drop_detector = detectors[1] if len(detectors) >= 2 else None
+        if drop_detector is None and detectors:
+            drop_detector = {"type": "detector", **_params(detectors[0])}
     else:
-        bus_wgs = waveguides
+        # An add-drop placement keeps the drop bus off the all-pass through path.
+        bus_wgs = waveguides[:1] if placed == "add-drop" and len(waveguides) >= 2 else waveguides
         drop_wgs = []
+        drop_coupler = None
+        drop_detector = None
 
     previous = "src"
     previous_port = "out"
@@ -320,9 +351,9 @@ def from_devices(devices: list[dict], name: str = "placement") -> PhotonicGraph:
         graph.add(det_id, "detector", _params(detectors[0]))
         graph.connect(previous, previous_port, det_id, "in")
 
-    if config == "add-drop" and len(couplers) >= 2:
-        drop_id = _node_id(couplers[1], "cpl_drop")
-        graph.add(drop_id, "coupler", _params(couplers[1]))
+    if config == "add-drop" and drop_coupler is not None:
+        drop_id = _node_id(drop_coupler, "cpl_drop")
+        graph.add(drop_id, "coupler", _params(drop_coupler))
         graph.connect("ring", "drop", drop_id, "in")
         tail, tail_port = drop_id, "cross"
         for index, device in enumerate(drop_wgs):
@@ -330,9 +361,9 @@ def from_devices(devices: list[dict], name: str = "placement") -> PhotonicGraph:
             graph.add(node_id, "waveguide", _params(device))
             graph.connect(tail, tail_port, node_id, "in")
             tail, tail_port = node_id, "out"
-        if len(detectors) >= 2:
-            det_id = _node_id(detectors[1], "det_drop")
-            graph.add(det_id, "detector", _params(detectors[1]))
+        if drop_detector is not None:
+            det_id = _node_id(drop_detector, "det_drop")
+            graph.add(det_id, "detector", _params(drop_detector))
             graph.connect(tail, tail_port, det_id, "in")
 
     if len(heaters) > 1:
@@ -342,6 +373,18 @@ def from_devices(devices: list[dict], name: str = "placement") -> PhotonicGraph:
         graph.add(node_id, "heater", _params(heaters[0]))
         graph.connect(node_id, "out", "ring", "heat")
     return graph
+
+
+def graphs_from_devices(devices: list[dict], config: str = "all-pass") -> list[PhotonicGraph]:
+    """Placement graphs for one architecture, or both architectures on that chip."""
+    if config == "both":
+        return [
+            from_devices(devices, name="all-pass sensor", config="all-pass"),
+            from_devices(devices, name="add-drop sensor", config="add-drop"),
+        ]
+    if config in ("all-pass", "add-drop"):
+        return [from_devices(devices, name=f"{config} sensor", config=config)]
+    raise GraphError("config must be 'all-pass', 'add-drop', or 'both'")
 
 
 def _node_id(device: dict, fallback: str) -> str:

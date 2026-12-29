@@ -787,6 +787,18 @@ function starterDevices(): PlacedDevice[] {
   return arrange(next);
 }
 
+function ensureAddDropParts(devices: PlacedDevice[]): PlacedDevice[] {
+  let next = devices;
+  if (waveguides(next).length < 2) next = [...next, createDevice("waveguide", next)];
+  if (next.filter((d) => d.type === "coupler").length < 2) {
+    next = [...next, createDevice("coupler", next)];
+  }
+  if (next.filter((d) => d.type === "detector").length < 2) {
+    next = [...next, createDevice("detector", next)];
+  }
+  return next;
+}
+
 function nearestRing(x: number, y: number, devices: PlacedDevice[]) {
   const rings = devices.filter((d): d is RingDevice => d.type === "ring");
   if (!rings.length) return null;
@@ -1107,14 +1119,10 @@ export default function App() {
     setInverseBusy(true);
     try {
       const ring = devices.find((d): d is RingDevice => d.type === "ring");
-      const config =
-        inverseSettings.config === "both"
-          ? "both"
-          : (ring?.config ?? inverseSettings.config);
       const path = inverseSettings.loop === "ring" ? "/api/inverse/ring" : "/api/inverse";
       const body: Record<string, unknown> = {
         ...platform,
-        config,
+        config: inverseSettings.config,
         steps: inverseSettings.steps,
         step_size: inverseSettings.loop === "ring" ? 0.01 : 0.03,
         fabrication_aware: inverseSettings.fabricationAware,
@@ -1122,7 +1130,7 @@ export default function App() {
         erosion_radius_um: inverseSettings.erosionUm,
         fabrication_weight: inverseSettings.fabricationWeight,
       };
-      if (devices.length && inverseSettings.config !== "both") {
+      if (ring) {
         body.devices = devices;
       }
       if (circuit?.critical?.kappa != null) {
@@ -1155,7 +1163,16 @@ export default function App() {
     const designed = inverseRun?.graph?.devices;
     if (!designed?.length) return;
     setDevices((prev) => {
-      const next = prev.length ? prev.map((d) => ({ ...d })) : starterDevices();
+      let next = prev.length ? prev.map((d) => ({ ...d })) : starterDevices();
+      const designedRing = designed.find((d) => d.type === "ring");
+      if (designedRing?.config === "all-pass" || designedRing?.config === "add-drop") {
+        next = next.map((d) =>
+          d.type === "ring" ? { ...d, config: designedRing.config as RingConfig } : d
+        );
+      }
+      if (designedRing?.config === "add-drop") {
+        next = ensureAddDropParts(next);
+      }
       const used = new Set<string>();
       for (const spec of designed) {
         const match = next.find((d) => d.type === spec.type && !used.has(d.id));
@@ -1211,10 +1228,7 @@ export default function App() {
         d.id === ringId && d.type === "ring" ? { ...d, config } : d
       );
       if (config === "add-drop") {
-        if (waveguides(next).length < 2) next = [...next, createDevice("waveguide", next)];
-        if (next.filter((d) => d.type === "coupler").length < 2) {
-          next = [...next, createDevice("coupler", next)];
-        }
+        next = ensureAddDropParts(next);
       }
       return arrange(next);
     });
