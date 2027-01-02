@@ -1,6 +1,6 @@
 """Dual-level inverse design: a component DAG and a bounded parameter vector."""
 
-from inverse.graph import GraphError, PhotonicGraph, from_devices, sensor_graph
+from inverse.graph import GraphError, PhotonicGraph, from_devices, graphs_from_devices, sensor_graph
 from inverse.parameters import ParameterSet, ParameterSpec, bind
 from inverse.pipeline import (
     Stack,
@@ -23,6 +23,7 @@ __all__ = [
     "evaluate_realizations",
     "forward",
     "from_devices",
+    "graphs_from_devices",
     "run_inverse",
     "run_ring_inverse",
     "sensor_graph",

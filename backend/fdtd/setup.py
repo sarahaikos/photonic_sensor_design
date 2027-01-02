@@ -68,8 +68,7 @@ def describe_fdtd(
     npml = 10
     bc = BoundarySpec(kind="cpml", npml=npml, symmetry_x=None, symmetry_y=None)
     bc_dict = bc.to_dict()
-    bc_dict["absorbing"] = "graded conductivity PML"
-    bc_dict["note"] = "Polynomial profile (same grading as CPML). Convolutional CPML is not in the update yet."
+    bc_dict["note"] = "Convolutional CPML, 10 cells, polynomial grade m = 3, on the shared Yee stepper."
     couplers = [d for d in devices if d.get("type") == "coupler"]
     length = float(couplers[0]["length_um"]) if couplers else 12.0
     gap = float(couplers[0]["gap_nm"]) * 1e-3 if couplers else 0.20
@@ -133,7 +132,7 @@ def describe_fdtd(
             "wavelength_nm": wavelength_nm,
         },
         "engine": {
-            "scheme": "Yee interleaved E(n+1) / H(n+1/2)",
+            "scheme": "Yee interleaved E(n+1) / H(n+1/2) on the shared mesh",
             "courant": cfl,
             "parallel": "NumPy vectorized",
             "dimension": "2.5D in-plane coupler + 2D FDE cross-section",

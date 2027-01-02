@@ -56,16 +56,96 @@ def cpml_profile(npml: int, dx: float, dt: float, n_max: float, m: int = 3, kapp
     return sigma, kappa, b, c, eta, sigma_max
 
 
+def _fwd(field: np.ndarray, axis: int, spacing: float) -> np.ndarray:
+    """Forward difference with a PEC exterior sample of zero."""
+    out = np.zeros_like(field)
+    if axis == 0:
+        out[:-1, :] = (field[1:, :] - field[:-1, :]) / spacing
+        out[-1, :] = -field[-1, :] / spacing
+    else:
+        out[:, :-1] = (field[:, 1:] - field[:, :-1]) / spacing
+        out[:, -1] = -field[:, -1] / spacing
+    return out
+
+
+def _bwd(field: np.ndarray, axis: int, spacing: float) -> np.ndarray:
+    """Backward difference with a PEC exterior sample of zero."""
+    out = np.zeros_like(field)
+    if axis == 0:
+        out[1:, :] = (field[1:, :] - field[:-1, :]) / spacing
+        out[0, :] = field[0, :] / spacing
+    else:
+        out[:, 1:] = (field[:, 1:] - field[:, :-1]) / spacing
+        out[:, 0] = field[:, 0] / spacing
+    return out
+
+
+def _stretch_1d(n: int, npml: int, kappa: np.ndarray, b: np.ndarray, c: np.ndarray):
+    kappa_1d = np.ones(n)
+    b_1d = np.ones(n)
+    c_1d = np.zeros(n)
+    if npml < 1 or n < 2 * npml:
+        return kappa_1d, b_1d, c_1d
+    kappa_1d[:npml] = kappa[::-1]
+    b_1d[:npml] = b[::-1]
+    c_1d[:npml] = c[::-1]
+    kappa_1d[-npml:] = kappa
+    b_1d[-npml:] = b
+    c_1d[-npml:] = c
+    return kappa_1d, b_1d, c_1d
+
+
 class CPML:
+    """2D TMz convolutional PML. Corrects an unstretched Yee step in the outer cells."""
+
     def __init__(self, nx: int, ny: int, npml: int, dx: float, dy: float, dt: float, n_max: float):
-        self.npml = npml
-        _, _, bx, cx, _, _ = cpml_profile(npml, dx, dt, n_max)
-        _, _, by, cy, _, _ = cpml_profile(npml, dy, dt, n_max)
-        self.bx_lo, self.cx_lo = bx[::-1], cx[::-1]
-        self.bx_hi, self.cx_hi = bx, cx
-        self.by_lo, self.cy_lo = by[::-1], cy[::-1]
-        self.by_hi, self.cy_hi = by, cy
-        self.psi_ezx = np.zeros((nx, ny))
-        self.psi_ezy = np.zeros((nx, ny))
-        self.psi_hxy = np.zeros((nx, ny))
-        self.psi_hyx = np.zeros((nx, ny))
+        self.npml = int(npml)
+        self.nx = int(nx)
+        self.ny = int(ny)
+        _, kx, bx, cx, _, _ = cpml_profile(self.npml, dx, dt, n_max)
+        _, ky, by, cy, _, _ = cpml_profile(self.npml, dy, dt, n_max)
+        self.kappa_x, self.bx, self.cx = _stretch_1d(self.nx, self.npml, kx, bx, cx)
+        self.kappa_y, self.by, self.cy = _stretch_1d(self.ny, self.npml, ky, by, cy)
+        self.psi_ezx = np.zeros((self.nx, self.ny))
+        self.psi_ezy = np.zeros((self.nx, self.ny))
+        self.psi_hxy = np.zeros((self.nx, self.ny))
+        self.psi_hyx = np.zeros((self.nx, self.ny))
+
+    def correct_h(self, ez: np.ndarray, hx: np.ndarray, hy: np.ndarray, dt: float, dx: float, dy: float) -> None:
+        """Replace the unstretched H curl with the CPML stretched curl."""
+        ez2 = np.asarray(ez, dtype=np.float64).reshape(self.nx, self.ny)
+        hx2 = np.asarray(hx, dtype=np.float64).reshape(self.nx, self.ny)
+        hy2 = np.asarray(hy, dtype=np.float64).reshape(self.nx, self.ny)
+        dez_dy = _fwd(ez2, 1, dy)
+        dez_dx = _fwd(ez2, 0, dx)
+        self.psi_hxy = self.by * self.psi_hxy + self.cy * dez_dy
+        self.psi_hyx = self.bx[:, None] * self.psi_hyx + self.cx[:, None] * dez_dx
+        hx2 -= (dt / MU0) * ((1.0 / self.kappa_y - 1.0) * dez_dy + self.psi_hxy)
+        hy2 += (dt / MU0) * ((1.0 / self.kappa_x[:, None] - 1.0) * dez_dx + self.psi_hyx)
+        hx[...] = hx2.reshape(hx.shape)
+        hy[...] = hy2.reshape(hy.shape)
+
+    def correct_e(
+        self,
+        ez: np.ndarray,
+        hx: np.ndarray,
+        hy: np.ndarray,
+        eps: np.ndarray,
+        dt: float,
+        dx: float,
+        dy: float,
+    ) -> None:
+        """Replace the unstretched Ez curl with the CPML stretched curl."""
+        ez2 = np.asarray(ez, dtype=np.float64).reshape(self.nx, self.ny)
+        hx2 = np.asarray(hx, dtype=np.float64).reshape(self.nx, self.ny)
+        hy2 = np.asarray(hy, dtype=np.float64).reshape(self.nx, self.ny)
+        eps2 = np.asarray(eps, dtype=np.float64).reshape(self.nx, self.ny)
+        dhy_dx = _bwd(hy2, 0, dx)
+        dhx_dy = _bwd(hx2, 1, dy)
+        self.psi_ezx = self.bx[:, None] * self.psi_ezx + self.cx[:, None] * dhy_dx
+        self.psi_ezy = self.by * self.psi_ezy + self.cy * dhx_dy
+        stretch = ((1.0 / self.kappa_x[:, None] - 1.0) * dhy_dx + self.psi_ezx) - (
+            (1.0 / self.kappa_y - 1.0) * dhx_dy + self.psi_ezy
+        )
+        ez2 += (dt / EPS0) * stretch / np.maximum(eps2, 1e-30)
+        ez[...] = ez2.reshape(ez.shape)

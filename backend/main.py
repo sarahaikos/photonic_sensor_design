@@ -6,7 +6,7 @@ from circuit import analyze_circuit
 from coupler import analyze_coupler
 from detector import analyze_detector
 from fdtd.setup import run_fdtd
-from inverse.graph import GraphError, from_devices
+from inverse.graph import GraphError, graphs_from_devices
 from inverse.pipeline import Stack, SystemObjective, run_inverse, run_ring_inverse
 from ring import analyze_ring
 from topology import run_robustness_sweep, run_topology
@@ -55,7 +55,7 @@ class CouplerInput(BaseModel):
 
 class DetectorInput(BaseModel):
     wavelength_nm: float = Field(gt=0)
-    optical_power_uw: float = Field(gt=0)
+    optical_power_uw: float = Field(ge=0)
     responsivity_a_per_w: float = Field(gt=0)
     dark_current_na: float = Field(ge=0)
     bandwidth_mhz: float = Field(gt=0)
@@ -205,9 +205,8 @@ class InverseInput(BaseModel):
 def _inverse_graphs(payload: InverseInput):
     if not payload.devices:
         return None
-    name = "placement" if payload.config == "both" else f"{payload.config} sensor"
     try:
-        return [from_devices(payload.devices, name=name)]
+        return graphs_from_devices(payload.devices, payload.config)
     except GraphError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

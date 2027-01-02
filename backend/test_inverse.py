@@ -6,7 +6,7 @@ import unittest
 
 import numpy as np
 
-from inverse.graph import GraphError, PhotonicGraph, from_devices, sensor_graph
+from inverse.graph import GraphError, PhotonicGraph, from_devices, graphs_from_devices, sensor_graph
 from inverse.parameters import ParameterSpec, bind, system_specs
 from inverse.pipeline import (
     Stack,
@@ -78,6 +78,78 @@ class DagTest(unittest.TestCase):
         self.assertEqual(rebuilt[1]["gap_nm"], 180.0)
         self.assertEqual(rebuilt[2]["radius_um"], 8.0)
         self.assertEqual(graph.bus_coupler_id(), "cpl")
+
+    def test_from_devices_can_score_add_drop_on_an_all_pass_placement(self):
+        devices = [
+            {"type": "waveguide", "length_um": 80.0},
+            {"type": "coupler", "gap_nm": 180.0, "length_um": 10.0},
+            {"type": "ring", "radius_um": 8.0, "config": "all-pass"},
+            {
+                "type": "detector",
+                "responsivity_a_per_w": 0.8,
+                "dark_current_na": 1.0,
+                "bandwidth_mhz": 50.0,
+                "load_ohm": 50.0,
+            },
+        ]
+        graph = from_devices(devices, config="add-drop")
+        self.assertEqual(graph.nodes["ring"].params["config"], "add-drop")
+        self.assertEqual(graph.nodes["ring"].params["radius_um"], 8.0)
+        couplers = [node for node in graph.nodes.values() if node.kind == "coupler"]
+        self.assertEqual(len(couplers), 2)
+        self.assertEqual(couplers[0].params["gap_nm"], 180.0)
+        self.assertEqual(couplers[1].params["gap_nm"], 180.0)
+        waveguides = [node for node in graph.nodes.values() if node.kind == "waveguide"]
+        self.assertEqual(len(waveguides), 2)
+        self.assertEqual(waveguides[1].params["length_um"], 80.0)
+        detectors = [node for node in graph.nodes.values() if node.kind == "detector"]
+        self.assertEqual(len(detectors), 2)
+
+    def test_all_pass_override_keeps_the_through_path_of_an_add_drop_placement(self):
+        devices = [
+            {"id": "bus", "type": "waveguide", "length_um": 90.0},
+            {"id": "drop_bus", "type": "waveguide", "length_um": 70.0},
+            {"id": "cpl", "type": "coupler", "gap_nm": 160.0, "length_um": 11.0},
+            {"id": "cpl_drop", "type": "coupler", "gap_nm": 210.0, "length_um": 9.0},
+            {"id": "ring", "type": "ring", "radius_um": 9.0, "config": "add-drop"},
+            {"id": "det", "type": "detector", "responsivity_a_per_w": 0.9},
+            {"id": "det_drop", "type": "detector", "responsivity_a_per_w": 0.7},
+        ]
+        graph = from_devices(devices, config="all-pass")
+        self.assertEqual(graph.nodes["ring"].params["config"], "all-pass")
+        self.assertEqual(
+            [device["type"] for device in graph.to_devices()],
+            ["waveguide", "coupler", "ring", "detector"],
+        )
+        self.assertEqual(graph.nodes["bus"].params["length_um"], 90.0)
+        self.assertEqual(graph.nodes["cpl"].params["gap_nm"], 160.0)
+        self.assertNotIn("cpl_drop", graph.nodes)
+        self.assertNotIn("drop_bus", graph.nodes)
+
+    def test_both_architectures_keep_the_placed_geometry(self):
+        devices = [
+            {"type": "waveguide", "length_um": 80.0},
+            {"type": "coupler", "gap_nm": 180.0, "length_um": 10.0},
+            {"type": "ring", "radius_um": 8.0, "config": "all-pass"},
+            {"type": "detector", "responsivity_a_per_w": 0.8},
+        ]
+        graphs = graphs_from_devices(devices, "both")
+        self.assertEqual([graph.name for graph in graphs], ["all-pass sensor", "add-drop sensor"])
+        self.assertEqual(graphs[0].nodes["ring"].params["config"], "all-pass")
+        self.assertEqual(graphs[1].nodes["ring"].params["config"], "add-drop")
+        self.assertEqual(graphs[0].nodes["ring"].params["radius_um"], 8.0)
+        self.assertEqual(graphs[1].nodes["ring"].params["radius_um"], 8.0)
+        result = run_inverse(graphs=graphs, steps=1, step_size=0.01)
+        self.assertEqual(len(result["candidates"]), 2)
+        self.assertEqual(sum(1 for candidate in result["candidates"] if candidate["selected"]), 1)
+        self.assertIn(result["selected"], {"all-pass sensor", "add-drop sensor"})
+        selected = next(candidate for candidate in result["candidates"] if candidate["selected"])
+        ring = next(device for device in selected["graph"]["devices"] if device["type"] == "ring")
+        self.assertEqual(ring["config"], "all-pass" if result["selected"] == "all-pass sensor" else "add-drop")
+        if result["selected"] == "add-drop sensor":
+            kinds = [device["type"] for device in selected["graph"]["devices"]]
+            self.assertEqual(kinds.count("coupler"), 2)
+            self.assertEqual(kinds.count("waveguide"), 2)
 
 
 class ParameterTest(unittest.TestCase):
