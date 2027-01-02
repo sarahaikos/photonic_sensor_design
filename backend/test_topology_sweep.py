@@ -17,7 +17,15 @@ def _coupler_devices() -> list[dict]:
 class TopologySweepTest(unittest.TestCase):
     def test_single_run_includes_eta_curve(self):
         result = run_topology(
-            450.0, 220.0, 1550.0, 1.33, "TE", _coupler_devices(), steps=2, kappa_target=0.12
+            450.0,
+            220.0,
+            1550.0,
+            1.33,
+            "TE",
+            _coupler_devices(),
+            steps=2,
+            kappa_target=0.12,
+            thermo_optic=False,
         )
         curve = result["eta_curve"]
         self.assertIsNotNone(curve)

@@ -1057,7 +1057,7 @@ export default function App() {
     );
   }
 
-  async function runTopology(thermoOptic = false) {
+  async function runTopology(thermoOptic = true) {
     setTopologyBusy(true);
     try {
       const pin = devices.find((d): d is DetectorDevice => d.type === "detector");
@@ -2021,7 +2021,7 @@ export default function App() {
                   report={topologyRun}
                   busy={topologyBusy}
                   onRun={runTopology}
-                  onThermoRun={() => runTopology(true)}
+                  onOpticalRun={() => runTopology(false)}
                   sweep={topologySweep}
                   sweepBusy={topologySweepBusy}
                   onSweep={runTopologySweep}
@@ -3050,7 +3050,7 @@ function TopologyPanel({
   report,
   busy,
   onRun,
-  onThermoRun,
+  onOpticalRun,
   sweep,
   sweepBusy,
   onSweep,
@@ -3058,7 +3058,7 @@ function TopologyPanel({
   report: TopologyResult | null;
   busy: boolean;
   onRun: () => void;
-  onThermoRun: () => void;
+  onOpticalRun: () => void;
   sweep: TopologySweep | null;
   sweepBusy: boolean;
   onSweep: () => void;
@@ -3072,14 +3072,16 @@ function TopologyPanel({
         (η = {fmt(etas.dilated, 2)} / {fmt(etas.intermediate, 2)} / {fmt(etas.eroded, 2)};
         Piggott / Wang), including litho/etch bias, then adds circular and notched-square
         brush penalties so a sidewall transition cannot keep a sub-resolution notch.
-        Writes GDS. Same 2.5D strip as FDTD — not a 3D ring solve.
+        Each default step also scores heater-off and heater-on, the hot-to-cold κ
+        drift, and the ring resonance shift, with the optical and heat adjoints in
+        that same update. Writes GDS. Same 2.5D strip as FDTD — not a 3D ring solve.
       </p>
       <div className="spectrum-toolbar" style={{ justifyContent: "flex-start", gap: 8 }}>
         <button type="button" onClick={() => onRun()} disabled={busy || sweepBusy}>
           {busy ? "Running topology…" : "Run topology"}
         </button>
-        <button type="button" onClick={() => onThermoRun()} disabled={busy || sweepBusy}>
-          {busy ? "Running topology…" : "Run thermo-optic TO"}
+        <button type="button" onClick={() => onOpticalRun()} disabled={busy || sweepBusy}>
+          {busy ? "Running topology…" : "Run optical TO"}
         </button>
         <button type="button" onClick={onSweep} disabled={busy || sweepBusy}>
           {sweepBusy ? "Sweeping robustness…" : "Sweep dilated / eroded"}
