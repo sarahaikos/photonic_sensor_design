@@ -66,7 +66,7 @@ def run_topology(
     beta: float = 8.0,
     steps: int = 8,
     kappa_target: float | None = None,
-    thermo_optic: bool = False,
+    thermo_optic: bool = True,
 ) -> dict:
     scene, w_um, length_um, gap_um = _coupler_scene(width_nm, devices)
     if scene is None:
