@@ -85,6 +85,7 @@ class YeeFdtd:
         self.sigma = self._prepare_sigma(sigma)
         self._lorentz = self._prepare_lorentz(poles, pole_mask)
         self._e_prev = np.zeros(self._ops.n * 3, dtype=np.float64) if self._lorentz else None
+        self.cpml = None
 
     def __repr__(self) -> str:
         return (
@@ -108,6 +109,18 @@ class YeeFdtd:
         else:
             spacing = (float(grid.dx), float(grid.dy))
         return cls(eps, spacing, bc=bc, cfl=cfl, dt=dt)
+
+    def attach_cpml(self, npml: int, n_max: float):
+        """Absorb outgoing waves with a 2D convolutional PML on this stepper."""
+        if self.ndim != 2:
+            raise ValueError("CPML is implemented for the 2D coupler grid")
+        if self._lorentz:
+            raise ValueError("CPML and Lorentz poles are not combined on this stepper")
+        from fdtd.boundaries import CPML
+
+        dx, dy = self.spacing[0], self.spacing[1]
+        self.cpml = CPML(self.shape[0], self.shape[1], int(npml), dx, dy, self.dt, float(n_max))
+        return self
 
     @property
     def operators(self) -> YeeOperators:
@@ -191,6 +204,10 @@ class YeeFdtd:
         e = self.pack_e()
         h = self.pack_h() - (self.dt / MU0) * (self._ops.Ce @ e)
         self.Hx, self.Hy, self.Hz = _as_fields(unpack_field(h, self.shape))
+        if self.cpml is not None:
+            dx, dy = self.spacing[0], self.spacing[1]
+            self.cpml.correct_h(self.Ez, self.Hx, self.Hy, self.dt, dx, dy)
+            h = self.pack_h()
         if self._lorentz:
             e = self._advance_lorentz(e, h)
         else:
@@ -202,6 +219,9 @@ class YeeFdtd:
                 beta = self._sigma_vector() * self.dt / (2.0 * EPS0 * self._permittivity_vector())
                 e = ((1.0 - beta) * e + advance) / (1.0 + beta)
         self.Ex, self.Ey, self.Ez = _as_fields(unpack_field(e, self.shape))
+        if self.cpml is not None:
+            dx, dy = self.spacing[0], self.spacing[1]
+            self.cpml.correct_e(self.Ez, self.Hx, self.Hy, self.eps_r, self.dt, dx, dy)
         if jz is not None:
             current = self.dt * self._coerce(jz) / (EPS0 * self.eps_r)
             if self.sigma is not None:

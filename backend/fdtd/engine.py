@@ -1,4 +1,4 @@
-"""2D Yee FDTD (Ez, Hx, Hy) with graded CPML-profile absorbers, mode injection, DFT.
+"""2D Yee FDTD (Ez, Hx, Hy) on the shared mesh, with convolutional CPML, mode injection, DFT.
 
 Propagation is +y. Transverse is x. 2.5D in-plane engine for a directional coupler.
 """
@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import numpy as np
 
-from fdtd.materials import C0, EPS0, MU0
+from fdtd.materials import C0
 from fdtd.mesh import YeeGrid
 from fdtd.monitors import overlap, poynting_power
 from fdtd.sources import gaussian_mode
+from fdtd.yee import YeeFdtd
 
 
 def run_yee(
@@ -23,21 +24,15 @@ def run_yee(
     wg_width_um: float,
     steps: int | None = None,
 ) -> dict:
-    eps = grid.eps_r
     nx, ny = grid.nx, grid.ny
-    dx, dy = grid.dx, grid.dy
-    dt = 0.49 * min(dx, dy) / C0 / np.sqrt(2.0)
+    dx = grid.dx
     freq = C0 / (wavelength_nm * 1e-9)
     omega = 2 * np.pi * freq
     n_steps = steps or min(4000, max(1000, int(2.2 * ny * max(grid.n_max, 1.5))))
 
-    Ez = np.zeros((nx, ny))
-    Hx = np.zeros((nx, ny))
-    Hy = np.zeros((nx, ny))
-    damp = _cpml_damp(nx, ny, grid.npml)
-
-    db = dt / MU0 / dx
-    ce = dt / EPS0 / dx
+    sim = YeeFdtd.from_yee_grid(grid, bc="pec", cfl=0.49)
+    sim.attach_cpml(grid.npml, grid.n_max)
+    dt = sim.dt
 
     j_src = _index(grid.y, src_y)
     j_mon = _index(grid.y, mon_y)
@@ -52,6 +47,7 @@ def run_yee(
 
     t0 = 3.0 / freq
     tau = 0.6 / freq
+    jz = np.zeros(sim.shape)
 
     dft_ez_src = np.zeros(nx, dtype=complex)
     dft_hx_src = np.zeros(nx, dtype=complex)
@@ -62,28 +58,21 @@ def run_yee(
     for n in range(n_steps):
         t = n * dt
         pulse = np.exp(-((t - t0) / tau) ** 2) * np.sin(omega * t)
-        Ez[:, j_src] += ce * profile * pulse
+        jz.fill(0.0)
+        jz[:, j_src, 0] = profile * pulse
+        sim.step(jz=jz)
 
-        Hx[:, :-1] -= db * (Ez[:, 1:] - Ez[:, :-1])
-        Hy[:-1, :] += db * (Ez[1:, :] - Ez[:-1, :])
-        Hx *= damp
-        Hy *= damp
-
-        curl = np.zeros_like(Ez)
-        curl[1:, :] += Hy[1:, :] - Hy[:-1, :]
-        curl[:, 1:] -= Hx[:, 1:] - Hx[:, :-1]
-        Ez += ce * curl / np.maximum(eps, 1.0)
-        Ez *= damp
-
+        ez = sim.Ez[:, :, 0]
+        hx = sim.Hx[:, :, 0]
         if n > n_steps // 5:
             phase = np.exp(-1j * omega * t)
-            dft_ez_src += Ez[:, j_src + 4] * phase
-            dft_hx_src += Hx[:, j_src + 4] * phase
-            dft_ez_mon += Ez[:, j_mon] * phase
-            dft_hx_mon += Hx[:, j_mon] * phase
+            dft_ez_src += ez[:, j_src + 4] * phase
+            dft_hx_src += hx[:, j_src + 4] * phase
+            dft_ez_mon += ez[:, j_mon] * phase
+            dft_hx_mon += hx[:, j_mon] * phase
 
         if n == n_steps * 2 // 3:
-            snap = np.abs(Ez).copy()
+            snap = np.abs(ez).copy()
 
     eth = float(np.sum(np.abs(dft_ez_mon[mask_th]) ** 2))
     edr = float(np.sum(np.abs(dft_ez_mon[mask_dr]) ** 2)) if drop_x is not None else 0.0
@@ -127,7 +116,7 @@ def run_yee(
     return {
         "steps": n_steps,
         "dt_fs": dt * 1e15,
-        "courant": float(C0 * dt / dx * np.sqrt(2.0)),
+        "courant": float(sim.courant),
         "t_through": t_through,
         "t_drop": t_drop,
         "kappa": t_drop,
@@ -140,27 +129,9 @@ def run_yee(
         "parallel": "numpy-vectorized",
         "dft": True,
         "poynting": True,
-        "absorbing": "CPML-profiled conductivity PML",
+        "absorbing": "CPML",
     }
 
 
 def _index(coords: np.ndarray, value: float) -> int:
     return int(np.clip(np.searchsorted(coords, value), 4, coords.size - 5))
-
-
-def _cpml_damp(nx: int, ny: int, npml: int, m: int = 3) -> np.ndarray:
-    """Polynomial conductivity profile (same grading as CPML) applied as a field damper."""
-    damp = np.ones((nx, ny))
-    if npml < 2:
-        return damp
-    for i in range(npml):
-        r = ((npml - i) / npml) ** m
-        factor = np.exp(-2.2 * r)
-        damp[i, :] *= factor
-        damp[-1 - i, :] *= factor
-    for j in range(npml):
-        r = ((npml - j) / npml) ** m
-        factor = np.exp(-2.2 * r)
-        damp[:, j] *= factor
-        damp[:, -1 - j] *= factor
-    return damp

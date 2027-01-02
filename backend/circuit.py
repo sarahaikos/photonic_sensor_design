@@ -155,7 +155,7 @@ def analyze_circuit(
         power = pin * t_port
         det = analyze_detector(
             wavelength_nm=wavelength_nm,
-            optical_power_uw=max(power, 1e-9),
+            optical_power_uw=max(power, 0.0),
             responsivity_a_per_w=float(d.get("responsivity_a_per_w", 0.9)),
             dark_current_na=float(d.get("dark_current_na", 5)),
             bandwidth_mhz=float(d.get("bandwidth_mhz", 100)),
