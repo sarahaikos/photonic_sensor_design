@@ -9,8 +9,12 @@ from datetime import datetime, timezone
 
 import numpy as np
 
+from bias_sweep import apply_scenario, dilation_erosion_scenarios, scenario_signed_offset
+from fabrication_penalty import DesignRules, fabrication_penalty
 from fdtd.geometry import Rect, Scene
+from geometry_bias import DensityField, detect_invalid, offset_density_vjp
 from mfs_brush import BRUSH_BETA, brush_report, length_scale_brushes, mfs_penalty
+from robust_optimizer import RobustWeights, combine_objectives, evaluate_robust
 from thermo import (
     DN_DT_SI,
     bicgstab_field,
@@ -50,6 +54,10 @@ _ROBUST_ETAS = (("dilated", 0.3), ("intermediate", 0.5), ("eroded", 0.7))
 _SOLVE_TOL = 1e-5
 _SOLVE_ITERS = 4000
 _MATERIAL_LOSS = 0.015
+# Sidewall bias used as the lithography process corners, in micrometers.
+_BIAS_UM = 0.02
+_FABRICATION_WEIGHT = 1.0
+_INVALID_LOSS = 1.0e6
 
 
 def run_topology(
@@ -67,6 +75,10 @@ def run_topology(
     steps: int = 8,
     kappa_target: float | None = None,
     thermo_optic: bool = True,
+    fabrication_aware: bool = True,
+    dilation_radius_um: float = _BIAS_UM,
+    erosion_radius_um: float = _BIAS_UM,
+    fabrication_weight: float = _FABRICATION_WEIGHT,
 ) -> dict:
     scene, w_um, length_um, gap_um = _coupler_scene(width_nm, devices)
     if scene is None:
@@ -160,6 +172,12 @@ def run_topology(
             etch=etch,
             heat_circuit=heat_circuit,
             brushes=brushes,
+            mfs_nm=mfs_nm,
+            min_gap_nm=min_gap_nm,
+            fabrication_aware=fabrication_aware,
+            dilation_radius_um=dilation_radius_um,
+            erosion_radius_um=erosion_radius_um,
+            fabrication_weight=fabrication_weight,
         )
 
     rho_f = helmholtz_filter(rho, r_px)
@@ -236,6 +254,12 @@ def run_topology(
             )
             + "; morphological litho-etch inside the sensitivity and on the GDS (not SEM-trained)"
             + "; circular and notched-square brush penalties on linewidth, gap, and sidewall transitions (Hammond 2021)"
+            + (
+                "; fabrication-aware objective: worst optical process corner plus foundry MFS "
+                "(linewidth, spacing, enclosed area, curvature) on eroded, nominal, and dilated copies"
+                if fabrication_aware
+                else ""
+            )
         ),
         "vectorizer": "marching squares + Ramer–Douglas–Peucker",
         "dx_nm": dx_um * 1e3,
@@ -282,6 +306,13 @@ def run_topology(
         "thermal": thermal,
         "field_t": field_t,
         "brushes": brush_report(fabricated, brushes, design if design.any() else np.ones_like(fabricated, dtype=bool)),
+        "fabrication_aware": bool(fabrication_aware),
+        "objective": None if not history else float(history[-1]["objective"]),
+        "worst_case": None if not history else history[-1].get("worst_case"),
+        "mfs_penalty": None if not history else history[-1].get("fabrication"),
+        "process_corners": None
+        if not history
+        else history[-1].get("process_corners"),
     }
 
 
@@ -686,6 +717,9 @@ def _sweep_case(
         robust=robust,
         polarization=polarization,
         brushes=brushes,
+        mfs_nm=mfs_nm,
+        min_gap_nm=mfs_nm,
+        fabrication_aware=True,
     )
     rho_f = helmholtz_filter(rho, r_px)
     variants = {name: _project_design(rho_f, design, rho0, beta, eta) for name, eta in _ROBUST_ETAS}
@@ -761,6 +795,264 @@ def _coupled_hot(rho_window, xs, ys, heat):
     }
 
 
+def topology_design_rules(mfs_nm: float, min_gap_nm: float, filter_radius_um: float = 0.0) -> DesignRules:
+    """Foundry limits for a coupler density, in micrometers.
+
+    Linewidth and spacing follow the DUV MFS. Enclosed area is the square of
+    that linewidth. Curvature uses the Helmholtz filter radius when it is
+    positive: a 40 nm raster cannot meet a 1 µm bend rule, and that bend
+    belongs to the ring inverse loop.
+    """
+    mfs_um = float(mfs_nm) * 1e-3
+    gap_um = float(min_gap_nm) * 1e-3
+    radius = float(filter_radius_um) if filter_radius_um and filter_radius_um > 0.0 else 0.0
+    return DesignRules(
+        min_linewidth=mfs_um,
+        min_spacing=gap_um,
+        min_radius=radius,
+        min_enclosed_area=mfs_um * mfs_um,
+    )
+
+
+def _corner_name(scenario) -> str:
+    if scenario.operator == "erode":
+        return "eroded"
+    if scenario.operator == "dilate":
+        return "dilated"
+    return "nominal"
+
+
+def _fabrication_aware_corners(
+    mid,
+    rho_f,
+    design,
+    xs,
+    ys,
+    dx_um,
+    r_px,
+    beta,
+    n_core,
+    n_bg,
+    wavelength_nm,
+    w_um,
+    gap_um,
+    target,
+    npml,
+    mfs_nm,
+    min_gap_nm,
+    dilation_radius_um,
+    erosion_radius_um,
+    fabrication_weight,
+    *,
+    polarization="TM",
+    etch=None,
+):
+    """Worst optical process corner plus the foundry MFS penalty of those copies.
+
+    The nominal geometry is the intermediate etched blueprint. Dilation and
+    erosion are the same sidewall moves as the rest of the fabrication stack.
+    The returned scalar uses ``evaluate_robust`` / ``combine_objectives``.
+    The gradient is the smooth MFS penalty of the worst copy, chained back
+    through the offset, the etch, the projection, and the Helmholtz filter.
+    """
+    rules = topology_design_rules(mfs_nm, min_gap_nm, r_px * dx_um)
+    scenarios = dilation_erosion_scenarios(
+        [float(dilation_radius_um)],
+        [float(erosion_radius_um)],
+    )
+    nominal = DensityField(np.asarray(mid["rho_p"], dtype=float), float(dx_um))
+    weights = RobustWeights(optical=1.0, fabrication=float(fabrication_weight))
+
+    def optical_loss(geometry):
+        rho = geometry.rho if isinstance(geometry, DensityField) else np.asarray(geometry, dtype=float)
+        split, _e_fwd, ok = _fdfd_split(
+            rho,
+            xs,
+            ys,
+            dx_um,
+            n_core,
+            n_bg,
+            wavelength_nm,
+            w_um,
+            gap_um,
+            npml,
+            polarization=polarization,
+        )
+        if not ok or split is None:
+            return _INVALID_LOSS
+        return float((float(split[1]) - float(target)) ** 2)
+
+    evaluation = evaluate_robust(nominal, optical_loss, rules, scenarios, weights)
+    corner_rows = []
+    fab_grads = []
+    fab_values = []
+    worst_fab = -1.0
+    for scenario, optical, fabrication in zip(
+        scenarios, evaluation.optical_losses, evaluation.fabrication_penalties
+    ):
+        biased = apply_scenario(nominal, scenario, soft=True, beta=beta)
+        check = detect_invalid(biased, reference=nominal)
+        penalty = fabrication_penalty(biased, rules, mask=design, beta=beta)
+        corner_rows.append(
+            {
+                "name": _corner_name(scenario),
+                "optical": float(optical),
+                "fabrication": float(fabrication),
+                "invalid": bool(check.invalid or optical >= _INVALID_LOSS),
+                "offset_um": float(scenario_signed_offset(scenario)),
+            }
+        )
+        if penalty.gradient is None or check.invalid:
+            continue
+        chain = offset_density_vjp(
+            nominal.rho,
+            scenario_signed_offset(scenario) / float(dx_um),
+            beta,
+            penalty.gradient,
+        )
+        fab_values.append(float(penalty.value))
+        fab_grads.append(chain)
+        if float(penalty.value) >= worst_fab:
+            worst_fab = float(penalty.value)
+
+    fab_sens = None
+    if fab_grads:
+        active = [
+            grad
+            for value, grad in zip(fab_values, fab_grads)
+            if value >= worst_fab - 1e-8 * (1.0 + abs(worst_fab))
+        ]
+        fab_upstream = np.mean(np.stack(active, axis=0), axis=0)
+        fab_sens = _chain_density_gradient(
+            fab_upstream,
+            mid.get("rho_proj", mid["rho_p"]),
+            rho_f,
+            design,
+            beta,
+            mid.get("eta", 0.5),
+            r_px,
+            etch,
+        )
+
+    optical_sens = None
+    if evaluation.optical_losses:
+        worst_index = int(np.argmax(evaluation.optical_losses))
+        if evaluation.optical_losses[worst_index] < _INVALID_LOSS:
+            optical_sens = _biased_optical_sensitivity(
+                nominal,
+                scenarios[worst_index],
+                mid,
+                rho_f,
+                design,
+                xs,
+                ys,
+                dx_um,
+                r_px,
+                beta,
+                n_core,
+                n_bg,
+                wavelength_nm,
+                w_um,
+                gap_um,
+                target,
+                npml,
+                polarization=polarization,
+                etch=etch,
+            )
+
+    report = {
+        "objective": float(evaluation.objective),
+        "worst_case": float(evaluation.worst_case),
+        "fabrication": float(evaluation.fabrication),
+        "corners": corner_rows,
+        "invalid_scenarios": int(evaluation.invalid_scenarios),
+    }
+    return report, fab_sens, optical_sens
+
+
+def _biased_optical_sensitivity(
+    nominal: DensityField,
+    scenario,
+    mid,
+    rho_f,
+    design,
+    xs,
+    ys,
+    dx_um,
+    r_px,
+    beta,
+    n_core,
+    n_bg,
+    wavelength_nm,
+    w_um,
+    gap_um,
+    target,
+    npml,
+    *,
+    polarization="TM",
+    etch=None,
+):
+    """∂(T_drop − target)² / ∂ρ for one morphologically biased copy."""
+    biased = apply_scenario(nominal, scenario, soft=True, beta=beta)
+    if detect_invalid(biased, reference=nominal).invalid:
+        return None
+    split, e_fwd, ok = _fdfd_split(
+        biased.rho,
+        xs,
+        ys,
+        dx_um,
+        n_core,
+        n_bg,
+        wavelength_nm,
+        w_um,
+        gap_um,
+        npml,
+        polarization=polarization,
+    )
+    if not ok or split is None or e_fwd is None:
+        return None
+    t_drop = float(split[1])
+    dJ_dt = 2.0 * (t_drop - float(target))
+    eps, k0, _ = _eps_pml(biased.rho, xs, ys, dx_um, n_core, n_bg, wavelength_nm, npml)
+    _, jmon = _jsrc_jmon(e_fwd.shape[1], npml, dx_um)
+    through, drop = _port_masks(xs, w_um, gap_um)
+    field_grad = port_field_grad(e_fwd, through, drop, jmon, target, dJ_dt=dJ_dt)
+    te = str(polarization).upper() == "TE"
+    apply = te_apply if te else helmholtz_apply
+    lam, adjoint_ok = optical_adjoint_field(
+        eps,
+        k0,
+        dx_um,
+        field_grad,
+        apply=apply,
+        solve=lambda op, rhs: _cocg(op, rhs, tol=_SOLVE_TOL, maxiter=_SOLVE_ITERS),
+    )
+    if not adjoint_ok:
+        return None
+    if te:
+        dJ_deps = te_permittivity_gradient(e_fwd, lam, eps, k0, dx_um, loss=_MATERIAL_LOSS)
+    else:
+        dJ_deps = permittivity_gradient(e_fwd, lam, k0, loss=_MATERIAL_LOSS)
+    d_rho, _d_t = permittivity_derivatives(biased.rho, None, n_core, n_bg, 0.0, 0.0)
+    sens_biased = np.asarray(dJ_deps, dtype=float) * d_rho
+    sens_nominal = offset_density_vjp(
+        nominal.rho,
+        scenario_signed_offset(scenario) / float(dx_um),
+        beta,
+        sens_biased,
+    )
+    return _chain_density_gradient(
+        sens_nominal,
+        mid.get("rho_proj", mid["rho_p"]),
+        rho_f,
+        design,
+        beta,
+        mid.get("eta", 0.5),
+        r_px,
+        etch,
+    )
+
+
 def _optimize(
     rho,
     design,
@@ -784,6 +1076,12 @@ def _optimize(
     etch=None,
     heat_circuit=None,
     brushes=None,
+    mfs_nm: float = 150.0,
+    min_gap_nm: float = 150.0,
+    fabrication_aware: bool = True,
+    dilation_radius_um: float = _BIAS_UM,
+    erosion_radius_um: float = _BIAS_UM,
+    fabrication_weight: float = _FABRICATION_WEIGHT,
 ):
     """Sum the κ error of every scored blueprint, then step on that gradient.
 
@@ -793,6 +1091,11 @@ def _optimize(
     intermediate projection before etch. Circular and notched-square brush
     penalties add a second step, normalized on their own, so a sub-resolution
     notch or a thin sidewall moves even when the optical gradient is larger.
+
+    With ``fabrication_aware``, each step also scores eroded, nominal, and
+    dilated sidewall copies. The recorded objective is the shared
+    fabrication-aware scalar: worst optical loss plus the foundry MFS
+    penalty of those copies.
     """
     history = []
     field_ez = None
@@ -937,7 +1240,50 @@ def _optimize(
                 brush_sens = None
         brush_w = _brush_weight(k, steps)
         brush_val = float(brush_terms["total"]) if brush_terms else 0.0
-        obj = scored + gray_w * gray + brush_w * brush_val
+        fab_eval = None
+        fab_sens = None
+        fab_optical_sens = None
+        wang_worst = max(float(candidate["err"]) for candidate in candidates)
+        if fabrication_aware and mid is not None:
+            fab_eval, fab_sens, fab_optical_sens = _fabrication_aware_corners(
+                mid,
+                rho_f,
+                design,
+                xs,
+                ys,
+                dx_um,
+                r_px,
+                beta,
+                n_core,
+                n_bg,
+                wavelength_nm,
+                w_um,
+                gap_um,
+                target,
+                npml,
+                mfs_nm,
+                min_gap_nm,
+                dilation_radius_um,
+                erosion_radius_um,
+                fabrication_weight,
+                polarization=polarization,
+                etch=etch,
+            )
+        if fab_eval is not None:
+            worst_optical = max(wang_worst, float(fab_eval["worst_case"]))
+            obj = (
+                combine_objectives(
+                    worst_optical,
+                    float(fab_eval["fabrication"]),
+                    1.0,
+                    fabrication_weight,
+                )
+                + gray_w * gray
+                + brush_w * brush_val
+            )
+        else:
+            worst_optical = wang_worst
+            obj = scored + gray_w * gray + brush_w * brush_val
         rec = {
             "step": k + 1,
             "objective": float(obj),
@@ -946,6 +1292,7 @@ def _optimize(
             "thermal": worst["thermal"],
             "drift": float(drift),
             "beta": float(beta),
+            "worst_case": float(worst_optical),
         }
         for name, _eta in _ROBUST_ETAS:
             off = by_key.get((name, "off"))
@@ -965,6 +1312,10 @@ def _optimize(
             rec["brush_gap"] = float(brush_terms["gap"])
             rec["brush_notch"] = float(brush_terms["notch"])
             rec["brush_weight"] = float(brush_w)
+        if fab_eval is not None:
+            rec["fabrication"] = float(fab_eval["fabrication"])
+            rec["fabrication_weight"] = float(fabrication_weight)
+            rec["process_corners"] = fab_eval["corners"]
         history.append(rec)
         if mid["e_fwd"] is not None:
             field_ez = _ez_field(xs, ys, mid["e_fwd"])
@@ -973,14 +1324,22 @@ def _optimize(
         sens = pieces[0]
         for piece in pieces[1:]:
             sens = sens + piece
+        if fab_optical_sens is not None:
+            sens = sens + fab_optical_sens
         sens = sens + _grayscale_sensitivity(rho_f, design, beta, gray_w, r_px)
         rec["gradient"] = "optical+heat" if heat_used else "optical"
+        if fab_eval is not None:
+            rec["gradient"] = rec["gradient"] + "+fabrication"
         peak = float(np.max(np.abs(sens[design]))) if design.any() else 1.0
         step = 0.05 * sens / (peak + 1e-12)
         if brush_sens is not None and np.isfinite(brush_sens).all():
             b_peak = float(np.max(np.abs(brush_sens[design]))) if design.any() else 0.0
             if b_peak > 1e-10:
                 step = step + 0.05 * brush_w * brush_sens / b_peak
+        if fab_sens is not None and np.isfinite(fab_sens).all():
+            f_peak = float(np.max(np.abs(fab_sens[design]))) if design.any() else 0.0
+            if f_peak > 1e-10:
+                step = step + 0.05 * float(fabrication_weight) * fab_sens / f_peak
         updated = np.clip(rho - step, 0.0, 1.0)
         rho = np.where(design, 0.75 * rho + 0.25 * updated, rho)
     return rho, history, t_th, t_dr, field_ez

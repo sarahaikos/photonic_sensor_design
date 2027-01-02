@@ -39,6 +39,7 @@ from inverse.graph import PhotonicGraph, sensor_graph
 from inverse.parameters import ParameterSet, bind, system_specs
 from monte_carlo import ProcessModel, Variation, estimated_yield, manufacturing_samples
 from ring import analyze_ring, kappa_for_critical
+from robust_optimizer import combine_objectives
 from thermo import (
     CORNERS_K,
     dn_eff_dt,
@@ -265,7 +266,7 @@ def evaluate_realizations(
         fab_values.append(float(fabrication))
     worst_optical = max(optical_losses) if optical_losses else _INVALID_LOSS
     worst_fab = max(fab_values) if fab_values else 0.0
-    objective_value = float(worst_optical) + float(fabrication_weight) * float(worst_fab)
+    objective_value = combine_objectives(worst_optical, worst_fab, 1.0, fabrication_weight)
     return {
         "objective": objective_value,
         "worst_case": float(worst_optical),
