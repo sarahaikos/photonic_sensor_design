@@ -74,7 +74,7 @@ def run_topology(
     beta: float = 8.0,
     steps: int = 8,
     kappa_target: float | None = None,
-    thermo_optic: bool = False,
+    thermo_optic: bool = True,
     fabrication_aware: bool = True,
     dilation_radius_um: float = _BIAS_UM,
     erosion_radius_um: float = _BIAS_UM,

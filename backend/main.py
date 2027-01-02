@@ -123,7 +123,7 @@ class TopologyInput(CircuitInput):
     beta: float = Field(default=8.0, gt=0)
     steps: int = Field(default=8, ge=0, le=20)
     kappa_target: float | None = Field(default=None, ge=0, le=1)
-    thermo_optic: bool = False
+    thermo_optic: bool = True
     fabrication_aware: bool = True
     dilation_radius_um: float = Field(default=0.02, ge=0)
     erosion_radius_um: float = Field(default=0.02, ge=0)

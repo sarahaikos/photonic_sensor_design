@@ -175,6 +175,40 @@ class HeatSolveTest(unittest.TestCase):
 
 
 class ThermoOpticLoopTest(unittest.TestCase):
+    def test_default_topology_scores_heat_in_the_same_step(self):
+        result = run_topology(
+            450.0,
+            220.0,
+            1550.0,
+            1.33,
+            "TE",
+            _devices(heater=True),
+            steps=1,
+            kappa_target=0.12,
+        )
+        self.assertTrue(result["thermo_optic"])
+        self.assertIsNotNone(result["thermal"])
+        self.assertIsNotNone(result["field_t"])
+        self.assertIn("drift", result["history"][0])
+        self.assertEqual(result["history"][0].get("gradient"), "optical+heat")
+
+    def test_optical_only_topology_skips_the_heat_solve(self):
+        result = run_topology(
+            450.0,
+            220.0,
+            1550.0,
+            1.33,
+            "TE",
+            _devices(heater=True),
+            steps=1,
+            kappa_target=0.12,
+            thermo_optic=False,
+        )
+        self.assertFalse(result["thermo_optic"])
+        self.assertIsNone(result["thermal"])
+        self.assertIsNone(result["field_t"])
+        self.assertEqual(result["history"][0].get("gradient"), "optical")
+
     def test_thermo_optic_to_scores_cold_and_hot(self):
         result = run_topology(
             450.0,
